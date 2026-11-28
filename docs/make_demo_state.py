@@ -7,6 +7,7 @@ profiles below and a seeded random generator, so the output is the same on every
 
     python3 docs/make_demo_state.py docs/demo/state.json
     python3 docs/make_demo_state.py --antigravity-sample usage/antigravity-state-sample.json
+    python3 docs/make_demo_state.py --codex-sample usage/codex-state-sample.json
     python3 docs/make_demo_state.py out.json --now 2026-11-19T15:40:00Z
 
 Times are epoch seconds and days are UTC dates, so render with `TZ=UTC` (docs/make_screenshots.sh does):
@@ -659,6 +660,7 @@ def antigravity(now: float, rng: random.Random) -> dict:
         return r2(sum(spend.values())), sum(tokens(m, v) for m, v in spend.items())
 
     usd_today, tok_today = totals(today)
+    usd24, tok24 = totals(now - DAY)
     usd7, tok7 = totals(today - 6 * DAY)
     usd30, tok30 = totals(today - 29 * DAY)
 
@@ -738,7 +740,7 @@ def antigravity(now: float, rng: random.Random) -> dict:
         "daily": daily,
         "trackedSince": int(tracked),
         "usd30d": usd30, "tokens30d": tok30, "usdToday": usd_today, "tokensToday": tok_today,
-        "usd7d": usd7, "tokens7d": tok7,
+        "usd24h": usd24, "tokens24h": tok24, "usd7d": usd7, "tokens7d": tok7,
         "weeks": weeks,
         "value": {"planName": plan, "planPriceUsd": price, "weekUsd": round(rate7), "monthUsd": month,
                   "timesPrice": r1(month / price), "pairs": 9, "confident": True, "reason": None,
@@ -784,6 +786,94 @@ def antigravity(now: float, rng: random.Random) -> dict:
     }
 
 
+# MARK: - Codex sample
+
+# The Antigravity models stand in for Codex ones: (model id, label on the page).
+CODEX_MODELS = {
+    "gemini-4-neon": ("gpt-6.2-sol", "Sol 6.2"),
+    "gemini-4-carbon": ("gpt-6.1-terra", "Terra 6.1"),
+    "gemini-3.8-flash": ("gpt-6-luna", "Luna 6"),
+}
+
+
+def codex_sample(now: float) -> dict:
+    """The `codex` block for usage/codex-state-sample.json (contract: usage/CODEX-STATE.md).
+
+    Invented like the Antigravity block (its own seed), reshaped to the keys usage/codex.py writes, with the
+    long lists cut short the way `codex.py` cuts them. Plan "Pro" at a price set in the owner's file."""
+    b = antigravity(now, random.Random(SEED + 2))
+    rename = {k: v[0] for k, v in CODEX_MODELS.items()}
+
+    def ren(d: dict) -> dict:
+        return {rename.get(k, k): v for k, v in d.items()}
+
+    plan, price = "Pro", 200.0
+    unpriced = "codex-auto-review"
+    b.update({"uuid": "codex", "name": "Codex", "short": "Codex", "planName": plan, "planPriceUsd": price})
+    for key, w in b["windows"].items():
+        w["forecast"]["bandWindow"] = key
+    for key, r in b["rates"].items():
+        size = "$10+" if key == "7d" else "$3+"
+        r["method"] = r["method"].replace("$60+" if key == "7d" else "$15+", size).replace("Gemini", "Codex")
+        r["quotaUsdPer100"], r["apiMix"] = r["usd_per_100"], 1.0
+    week = b["weeks"][0]
+    b["drift"] = [{"weekEnd": week["end"], "usd_per_100": b["rates"]["7d"]["usd_per_100"], "pairs": 1,
+                   "spend": dict(week["usd"]), "quotaUsdPer100": b["rates"]["7d"]["usd_per_100"], "apiMix": 1.0,
+                   "confident": False}]
+    for d in b["daily"]:
+        d["m"] = ren(d["m"])
+    b["daily"][-1]["unpriced"] = {unpriced: 2_904_117}     # tokens of calls with no published price, that day
+    for w in b["weeks"]:
+        w["m"] = ren(w["m"])
+        w.update({"approx": False, "scheduledEnd": None})
+    b["weeks"][0]["m"][unpriced] = [0.0, 6_318_402]
+    models = {}
+    for k, m in ren(b["models"]).items():
+        models[k] = {**m, "estimatedPriceCalls": 0}
+    models[unpriced] = {"calls": 214, "input": 1_204_331, "cached": 17_810_432, "cacheWrite": 0, "output": 20_118,
+                        "thinking": 8_406, "usd": 0.0, "missPct": 6.3, "efforts": {"Medium": 214},
+                        "priced": False, "priceConfirmed": False, "unpricedCalls": 214, "estimatedPriceCalls": 0}
+    b["models"] = models
+    v = b["value"]
+    v.update({"planName": plan, "planPriceUsd": price, "timesPrice": r1(v["monthUsd"] / price)})
+    for row in v["byModel"]:
+        row["model"], row["label"] = CODEX_MODELS[row["model"]]
+        row["timesPrice"] = r1(row["monthUsd"] / price)
+    cal = b["calibration"]
+    cal["thresholds"].update({"stretchUsd": {"5h": 3.0, "7d": 10.0}, "confidentUsd": 40.0})
+    cal["planFile"] = "~/Library/Application Support/ClaudeSwitcher/usage/codex-plan.json"
+    cal["account"] = {"filter": "account", "otherAccountCalls": 0, "unlabelledCalls": 0, "unlabelledUsed": True}
+    plan_since = int(day_start(now) - 40 * DAY + 9 * HOUR)
+    q = b["quotaSource"]
+    q.update({"file": "~/Library/Application Support/com.steipete.codexbar/history/codex.json",
+              "weekly": "the weekly limit of the ChatGPT account's Codex quota (one quota for every Codex surface)",
+              "liveFile": "~/Library/Application Support/ClaudeSwitcher/usage/codex-quota.jsonl",
+              "account": "a1b2c3d4e5f6", "planSince": plan_since})    # 12 hex of sha256 of the account key
+    calls = sum(m["calls"] for m in models.values())
+    old = b["coverage"]
+    b["coverage"] = {
+        "tokens": "exact", "usd": "estimate", "historySince": old["historySince"],
+        "sessionFiles": 1240, "compressedFiles": 1198, "archivedFiles": 64, "duplicateFilesDropped": 0,
+        "calls": calls * 4, "repeatsDropped": 2310, "unreadableFiles": 0, "malformedLines": 0,
+        "unpricedCalls30d": models[unpriced]["unpricedCalls"], "unconfirmedPrices": [], "fastCalls30d": 0,
+        "longContextCalls30d": 37, "sessionsByClient30d": {"Codex Desktop": 41, "codex_cli_rs": 12, "codex_exec": 3},
+        "accounts30d": 1, "planSeen": "pro", "planSeenAt": int(now - 25 * 60),
+        "pricesChecked": old["pricesChecked"], "priceSource": "https://developers.openai.com/api/docs/pricing",
+        "priceTier": "Standard; Fast-mode calls at Fast prices; prompts above 272K tokens at long-context prices",
+        "notCounted": "Codex cloud tasks, code review on GitHub, ChatGPT chat, other computers, "
+                      "calls older than 180 days",
+        "copiesDropped": 3104, "copyTokensDropped": 402_118_336, "planSince": plan_since,
+        "scanCached": True, "scanRescannedFiles": 2, "scanMs": 48, "scanComplete": True, "scanPendingFiles": 0,
+        "scanErrorFiles": 0,
+    }
+    # cut short like `codex.py`: three days, two weeks, the last drift rows, the ends of each series
+    b["daily"], b["weeks"], b["drift"] = b["daily"][-3:], b["weeks"][:2], b["drift"][-2:]
+    for w in b["windows"].values():
+        if "series" in w:
+            w["series"] = w["series"][:1] + w["series"][-3:]
+    return b
+
+
 # MARK: - Summary
 
 
@@ -813,6 +903,8 @@ def main() -> None:
     parser.add_argument("out", nargs="?", help="where to write the whole summary (state.json)")
     parser.add_argument("--antigravity-sample", metavar="PATH",
                         help="also write the antigravity block alone (usage/antigravity-state-sample.json)")
+    parser.add_argument("--codex-sample", metavar="PATH",
+                        help="also write a made-up codex block (usage/codex-state-sample.json)")
     parser.add_argument("--now", default=DEFAULT_NOW, help=f"the summary's moment, ISO 8601 (default {DEFAULT_NOW})")
     parser.add_argument("--print-now", action="store_true", help="print the moment as epoch seconds and exit")
     args = parser.parse_args()
@@ -820,8 +912,8 @@ def main() -> None:
     if args.print_now:
         print(int(now))
         return
-    if not args.out and not args.antigravity_sample:
-        parser.error("give an output path, --antigravity-sample, or both")
+    if not args.out and not args.antigravity_sample and not args.codex_sample:
+        parser.error("give an output path, --antigravity-sample and/or --codex-sample")
     state = build(now)
     if args.out:
         path = Path(args.out)
@@ -829,6 +921,8 @@ def main() -> None:
         path.write_text(json.dumps(state, indent=1, ensure_ascii=False) + "\n")
     if args.antigravity_sample:
         Path(args.antigravity_sample).write_text(json.dumps(state["antigravity"], indent=1, ensure_ascii=False) + "\n")
+    if args.codex_sample:
+        Path(args.codex_sample).write_text(json.dumps(codex_sample(now), indent=1, ensure_ascii=False) + "\n")
 
 
 if __name__ == "__main__":

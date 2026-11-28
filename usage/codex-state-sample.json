@@ -1,0 +1,586 @@
+{
+ "uuid": "codex",
+ "name": "Codex",
+ "short": "Codex",
+ "active": false,
+ "useHapp": false,
+ "windows": {
+  "5h": {
+   "pct": 34.0,
+   "measuredAt": 1795102560,
+   "resetsAt": 1795114200,
+   "source": "live",
+   "rolled": false,
+   "start": 1795096200,
+   "usd": {
+    "opus": 0.0,
+    "fable": 0.0,
+    "other": 28.7
+   },
+   "sinceMeasure": 0.2,
+   "series": [
+    [
+     1795096200,
+     0.0,
+     null
+    ],
+    [
+     1795101600,
+     26.5,
+     null
+    ],
+    [
+     1795102200,
+     31.2,
+     null
+    ],
+    [
+     1795102560,
+     34.0,
+     null
+    ]
+   ],
+   "forecast": {
+    "at": 1795102560,
+    "pct": 34.0,
+    "ratePerHour": 8.08,
+    "endPct": 60.1,
+    "endLo": 46.4,
+    "endHi": 100.0,
+    "hitAt": null,
+    "hitEarly": 1795112056,
+    "hitLate": null,
+    "checks": 48,
+    "bandSource": "own",
+    "bandWindow": "5h"
+   }
+  },
+  "7d": {
+   "pct": 47.0,
+   "measuredAt": 1795102560,
+   "resetsAt": 1795384800,
+   "source": "live",
+   "rolled": false,
+   "start": 1794780000,
+   "usd": {
+    "opus": 0.0,
+    "fable": 0.0,
+    "other": 248.4
+   },
+   "sinceMeasure": 0.1,
+   "series": [
+    [
+     1794780000,
+     0.0,
+     null
+    ],
+    [
+     1795096800,
+     41.8,
+     null
+    ],
+    [
+     1795100400,
+     44.3,
+     null
+    ],
+    [
+     1795102560,
+     47.0,
+     null
+    ]
+   ],
+   "forecast": {
+    "at": 1795102560,
+    "pct": 47.0,
+    "ratePerHour": 0.45,
+    "endPct": 82.4,
+    "endLo": 71.7,
+    "endHi": 100.0,
+    "hitAt": null,
+    "hitEarly": 1795382358,
+    "hitLate": null,
+    "checks": 12,
+    "bandSource": "default",
+    "bandWindow": "7d"
+   },
+   "sessions": {
+    "perWeek": 6.4,
+    "pairs": 6
+   }
+  }
+ },
+ "rates": {
+  "7d": {
+   "pct_per_usd": 0.1852,
+   "usd_per_100": 540.0,
+   "pairs": 9,
+   "source": "own",
+   "method": "From stretches with $10+ of this Mac's Codex spend between two readings; a stretch that moved the limit more than that spend explains (phone, chat app), or much less than the others agree on, is left out.",
+   "pairsUsed": 9,
+   "pairsDropped": 2,
+   "pairsLow": 0,
+   "range": [
+    506,
+    583
+   ],
+   "usd": 640.0,
+   "quotaUsdPer100": 540.0,
+   "apiMix": 1.0
+  },
+  "5h": {
+   "pct_per_usd": 1.1848,
+   "usd_per_100": 84.4,
+   "pairs": 11,
+   "source": "own",
+   "method": "From stretches with $3+ of this Mac's Codex spend between two readings; a stretch that moved the limit more than that spend explains (phone, chat app), or much less than the others agree on, is left out.",
+   "pairsUsed": 11,
+   "pairsDropped": 3,
+   "pairsLow": 1,
+   "range": [
+    79,
+    92
+   ],
+   "usd": 402.5,
+   "quotaUsdPer100": 84.4,
+   "apiMix": 1.0
+  }
+ },
+ "drift": [
+  {
+   "weekEnd": 1795384800,
+   "usd_per_100": 540.0,
+   "pairs": 1,
+   "spend": {
+    "opus": 0.0,
+    "fable": 0.0,
+    "other": 248.4
+   },
+   "quotaUsdPer100": 540.0,
+   "apiMix": 1.0,
+   "confident": false
+  }
+ ],
+ "kFable": 1.0,
+ "planName": "Pro",
+ "planPriceUsd": 200.0,
+ "has5h": true,
+ "lastMeasuredAt": 1795102560,
+ "lastPoll": null,
+ "daily": [
+  {
+   "day": "2026-11-17",
+   "opus": 0,
+   "fable": 0,
+   "other": 42.94,
+   "tokens": 107384774,
+   "m": {
+    "gpt-6.2-sol": [
+     34.12,
+     74175083
+    ],
+    "gpt-6.1-terra": [
+     6.28,
+     10130311
+    ],
+    "gpt-6-luna": [
+     2.54,
+     23079380
+    ]
+   }
+  },
+  {
+   "day": "2026-11-18",
+   "opus": 0,
+   "fable": 0,
+   "other": 63.77,
+   "tokens": 150749677,
+   "m": {
+    "gpt-6.2-sol": [
+     52.39,
+     113895323
+    ],
+    "gpt-6.1-terra": [
+     8.9,
+     14360722
+    ],
+    "gpt-6-luna": [
+     2.47,
+     22493632
+    ]
+   }
+  },
+  {
+   "day": "2026-11-19",
+   "opus": 0,
+   "fable": 0,
+   "other": 83.44,
+   "tokens": 207385610,
+   "m": {
+    "gpt-6.2-sol": [
+     73.13,
+     158972821
+    ],
+    "gpt-6.1-terra": [
+     6.06,
+     9774452
+    ],
+    "gpt-6-luna": [
+     4.25,
+     38638337
+    ]
+   },
+   "unpriced": {
+    "codex-auto-review": 2904117
+   }
+  }
+ ],
+ "trackedSince": 1787144700,
+ "usd30d": 1569.4,
+ "tokens30d": 3790719680,
+ "usdToday": 83.44,
+ "tokensToday": 207385610,
+ "usd24h": 111.27,
+ "tokens24h": 273179968,
+ "usd7d": 328.03,
+ "tokens7d": 790638995,
+ "weeks": [
+  {
+   "start": 1794780000,
+   "end": 1795384800,
+   "current": true,
+   "usd": {
+    "opus": 0.0,
+    "fable": 0.0,
+    "other": 248.4
+   },
+   "tokens": 604567896,
+   "peakPct": 47.0,
+   "peakAt": 1795102560,
+   "peakFinal": false,
+   "resetAt": null,
+   "m": {
+    "gpt-6.2-sol": [
+     210.26,
+     457090777
+    ],
+    "gpt-6.1-terra": [
+     26.64,
+     42972076
+    ],
+    "gpt-6-luna": [
+     11.5,
+     104505043
+    ],
+    "codex-auto-review": [
+     0.0,
+     6318402
+    ]
+   },
+   "approx": false,
+   "scheduledEnd": null
+  },
+  {
+   "start": 1794175200,
+   "end": 1794780000,
+   "current": false,
+   "usd": {
+    "opus": 0.0,
+    "fable": 0.0,
+    "other": 376.92
+   },
+   "tokens": 882279259,
+   "peakPct": 71.0,
+   "peakAt": 1794769200,
+   "peakFinal": true,
+   "resetAt": null,
+   "m": {
+    "gpt-6.2-sol": [
+     318.35,
+     692072033
+    ],
+    "gpt-6.1-terra": [
+     45.76,
+     73811901
+    ],
+    "gpt-6-luna": [
+     12.8,
+     116395325
+    ]
+   },
+   "approx": false,
+   "scheduledEnd": null
+  }
+ ],
+ "value": {
+  "planName": "Pro",
+  "planPriceUsd": 200.0,
+  "weekUsd": 540,
+  "monthUsd": 2348,
+  "timesPrice": 11.7,
+  "pairs": 9,
+  "confident": true,
+  "reason": null,
+  "byModel": [
+   {
+    "model": "gpt-6.2-sol",
+    "label": "Sol 6.2",
+    "monthUsd": 2278,
+    "timesPrice": 11.4,
+    "pairs": 7
+   },
+   {
+    "model": "gpt-6.1-terra",
+    "label": "Terra 6.1",
+    "monthUsd": 3334,
+    "timesPrice": 16.7,
+    "pairs": 2
+   },
+   {
+    "model": "gpt-6-luna",
+    "label": "Luna 6",
+    "monthUsd": 634,
+    "timesPrice": 3.2,
+    "pairs": 2
+   }
+  ],
+  "weekOpusUsd": 540,
+  "monthOpusUsd": 2348
+ },
+ "sessionPctOfWeek": 15.6,
+ "beta": true,
+ "models": {
+  "gpt-6.2-sol": {
+   "calls": 17167,
+   "input": 152962444,
+   "cached": 2679675421,
+   "cacheWrite": 0,
+   "output": 24083155,
+   "thinking": 10321352,
+   "usd": 1318.84,
+   "missPct": 5.4,
+   "efforts": {
+    "High": 16652,
+    "Medium": 515
+   },
+   "priced": true,
+   "priceConfirmed": true,
+   "unpricedCalls": 0,
+   "estimatedPriceCalls": 0
+  },
+  "gpt-6.1-terra": {
+   "calls": 1748,
+   "input": 23373915,
+   "cached": 265192941,
+   "cacheWrite": 0,
+   "output": 2453402,
+   "thinking": 1051458,
+   "usd": 181.08,
+   "missPct": 8.1,
+   "efforts": {
+    "High": 1748
+   },
+   "priced": true,
+   "priceConfirmed": true,
+   "unpricedCalls": 0,
+   "estimatedPriceCalls": 0
+  },
+  "gpt-6-luna": {
+   "calls": 3781,
+   "input": 78627316,
+   "cached": 545399003,
+   "cacheWrite": 0,
+   "output": 5305486,
+   "thinking": 2273780,
+   "usd": 69.48,
+   "missPct": 12.6,
+   "efforts": {
+    "High": 756,
+    "Medium": 3025
+   },
+   "priced": true,
+   "priceConfirmed": true,
+   "unpricedCalls": 0,
+   "estimatedPriceCalls": 0
+  },
+  "codex-auto-review": {
+   "calls": 214,
+   "input": 1204331,
+   "cached": 17810432,
+   "cacheWrite": 0,
+   "output": 20118,
+   "thinking": 8406,
+   "usd": 0.0,
+   "missPct": 6.3,
+   "efforts": {
+    "Medium": 214
+   },
+   "priced": false,
+   "priceConfirmed": false,
+   "unpricedCalls": 214,
+   "estimatedPriceCalls": 0
+  }
+ },
+ "valueReason": null,
+ "calibration": {
+  "stretches": {
+   "7d": 11,
+   "5h": 15
+  },
+  "sessionIntervals": 6,
+  "sessionPerWeekSoFar": 6.4,
+  "thresholds": {
+   "jitterPts": 2.0,
+   "stretchUsd": {
+    "5h": 3.0,
+    "7d": 10.0
+   },
+   "confidentStretches": 4,
+   "confidentUsd": 40.0,
+   "sessionMinPts": {
+    "5h": 5.0,
+    "7d": 3.0
+   },
+   "sessionPairs": 3,
+   "sessionSum7dPts": 12.0
+  },
+  "planFile": "~/Library/Application Support/ClaudeSwitcher/usage/codex-plan.json",
+  "planFileExists": true,
+  "account": {
+   "filter": "account",
+   "otherAccountCalls": 0,
+   "unlabelledCalls": 0,
+   "unlabelledUsed": true
+  }
+ },
+ "cache": {
+  "today": {
+   "readPct": 93.5,
+   "missPct": 6.5,
+   "coldCallsPct": 2.2,
+   "calls": 1241,
+   "readTokens": 191642813,
+   "missTokens": 13254169,
+   "writeTokens": 0,
+   "savedUsd": 304.71,
+   "missUsd": 17.82
+  },
+  "7d": {
+   "readPct": 93.2,
+   "missPct": 6.8,
+   "coldCallsPct": 2.6,
+   "calls": 5204,
+   "readTokens": 800418688,
+   "missTokens": 58306424,
+   "writeTokens": 0,
+   "savedUsd": 1321.58,
+   "missUsd": 84.58
+  },
+  "30d": {
+   "readPct": 92.9,
+   "missPct": 7.1,
+   "coldCallsPct": 2.9,
+   "calls": 22922,
+   "readTokens": 3513287115,
+   "missTokens": 268881891,
+   "writeTokens": 0,
+   "savedUsd": 5773.39,
+   "missUsd": 388.88
+  }
+ },
+ "coverage": {
+  "tokens": "exact",
+  "usd": "estimate",
+  "historySince": "2026-08-19",
+  "sessionFiles": 1240,
+  "compressedFiles": 1198,
+  "archivedFiles": 64,
+  "duplicateFilesDropped": 0,
+  "calls": 91640,
+  "repeatsDropped": 2310,
+  "unreadableFiles": 0,
+  "malformedLines": 0,
+  "unpricedCalls30d": 214,
+  "unconfirmedPrices": [],
+  "fastCalls30d": 0,
+  "longContextCalls30d": 37,
+  "sessionsByClient30d": {
+   "Codex Desktop": 41,
+   "codex_cli_rs": 12,
+   "codex_exec": 3
+  },
+  "accounts30d": 1,
+  "planSeen": "pro",
+  "planSeenAt": 1795101300,
+  "pricesChecked": "2026-11-18",
+  "priceSource": "https://developers.openai.com/api/docs/pricing",
+  "priceTier": "Standard; Fast-mode calls at Fast prices; prompts above 272K tokens at long-context prices",
+  "notCounted": "Codex cloud tasks, code review on GitHub, ChatGPT chat, other computers, calls older than 180 days",
+  "copiesDropped": 3104,
+  "copyTokensDropped": 402118336,
+  "planSince": 1791622800,
+  "scanCached": true,
+  "scanRescannedFiles": 2,
+  "scanMs": 48,
+  "scanComplete": true,
+  "scanPendingFiles": 0,
+  "scanErrorFiles": 0
+ },
+ "quotaSource": {
+  "app": "CodexBar",
+  "file": "~/Library/Application Support/com.steipete.codexbar/history/codex.json",
+  "fileModifiedAt": 1795101600,
+  "lastSampleAt": 1795102560,
+  "ageSec": 180,
+  "cadence": "CodexBar keeps at most the peak sample of each clock hour",
+  "weekly": "the weekly limit of the ChatGPT account's Codex quota (one quota for every Codex surface)",
+  "accountsInFile": 1,
+  "bySource": {
+   "codexbar": {
+    "5h": {
+     "count": 640,
+     "first": 1787151900,
+     "last": 1795100400
+    },
+    "7d": {
+     "count": 520,
+     "first": 1787151900,
+     "last": 1795100400
+    }
+   },
+   "live": {
+    "5h": {
+     "count": 540,
+     "first": 1792165200,
+     "last": 1795102560
+    },
+    "7d": {
+     "count": 492,
+     "first": 1792165200,
+     "last": 1795102560
+    }
+   }
+  },
+  "lastSource": "live",
+  "liveFile": "~/Library/Application Support/ClaudeSwitcher/usage/codex-quota.jsonl",
+  "liveFileExists": true,
+  "liveBadLines": 0,
+  "liveCompactedAt": null,
+  "samples": {
+   "5h": {
+    "count": 1180,
+    "first": 1787151900,
+    "last": 1795102560,
+    "today": 31
+   },
+   "7d": {
+    "count": 1012,
+    "first": 1787151900,
+    "last": 1795102560,
+    "today": 31
+   }
+  },
+  "account": "a1b2c3d4e5f6",
+  "planSince": 1791622800
+ }
+}
