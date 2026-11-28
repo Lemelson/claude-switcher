@@ -118,6 +118,9 @@ ENUM_MODELS = {
     "MODEL_PLACEHOLDER_M18": "gemini-3-flash",
 }
 DB_DIRS = ("antigravity/conversations", "antigravity-cli/conversations", "antigravity-ide/conversations")
+DEFAULT_GEMINI_HOME = os.environ.get("GEMINI_CLI_HOME") or os.path.expanduser("~/.gemini")
+T3_HOME = os.environ.get("T3_HOME") or os.path.expanduser("~/.t3")
+T3_DB_GLOB = "userdata/providers/antigravity/*/antigravity-acp/conversations"
 
 
 # ------------------------------------------------------------------------------- protobuf ----
@@ -365,12 +368,30 @@ FILE_STATS = ("dbCopiedBecauseLive", "dbWithoutGenMetadata", "dbUnreadable", "ro
               "rowsWithoutUsage")
 
 
-def conversation_files(gemini_home):
+def conversation_dirs(gemini_home, t3_home=None):
+    """Conversation folders across Antigravity app/CLI/IDE and T3 Code's antigravity-acp provider.
+
+    T3 Code stores its ACP conversations under ~/.t3/userdata/providers/antigravity/<hash>/antigravity-acp/conversations.
+    When callers pass a custom temporary `gemini_home` (e.g. unit tests) without `t3_home`, T3 Code is skipped so tests
+    stay isolated from the real Mac."""
+    dirs = [os.path.join(gemini_home, d) for d in DB_DIRS]
+    if t3_home is None:
+        if os.path.abspath(os.path.expanduser(gemini_home)) == os.path.abspath(os.path.expanduser(DEFAULT_GEMINI_HOME)):
+            t3_home = T3_HOME
+        else:
+            t3_home = ""
+    if t3_home:
+        dirs.extend(sorted(glob.glob(os.path.join(os.path.expanduser(t3_home), T3_DB_GLOB))))
+    return dirs
+
+
+def conversation_files(gemini_home, t3_home=None):
     """(database paths, names of encrypted .pb conversations). The same old conversation sits in more
     than one folder (app and IDE), so .pb files are counted once, by file name."""
-    paths = sorted(p for d in DB_DIRS for p in glob.glob(os.path.join(gemini_home, d, "*.db"))
+    dirs = conversation_dirs(gemini_home, t3_home)
+    paths = sorted(p for d in dirs for p in glob.glob(os.path.join(d, "*.db"))
                    if os.path.getsize(p) > 0)
-    pb = sorted({os.path.basename(p) for d in DB_DIRS for p in glob.glob(os.path.join(gemini_home, d, "*.pb"))})
+    pb = sorted({os.path.basename(p) for d in dirs for p in glob.glob(os.path.join(d, "*.pb"))})
     return paths, pb
 
 

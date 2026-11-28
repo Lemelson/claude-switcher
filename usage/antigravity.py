@@ -133,7 +133,7 @@ def file_sig(path):
 _load = qp.load_json
 _save = qp.save_json
 
-def scan(home=GEMINI_HOME, cache_path=SCAN_CACHE):
+def scan(home=GEMINI_HOME, cache_path=SCAN_CACHE, t3_home=None):
     """(unique priced events, coverage stats, {"cached": bool, "rescanned": n, "ms": n}).
 
     Two cache layers in DATA: `antigravity-scan.json` keeps the raw rows of every conversation
@@ -143,11 +143,12 @@ def scan(home=GEMINI_HOME, cache_path=SCAN_CACHE):
     only the second file is loaded. Prices depend on the call's date, not on today, so a cached price
     stays right; an edit of antigravity_beta.py (the parser or the price table) invalidates both."""
     t0 = time.time()
-    paths, pb = agb.conversation_files(home)
+    dirs = agb.conversation_dirs(home, t3_home)
+    paths, pb = agb.conversation_files(home, t3_home)
     encrypted_mtimes = []
     unreadable_encrypted = 0
-    for directory in agb.DB_DIRS:
-        for path in glob.glob(os.path.join(home, directory, "*.pb")):
+    for directory in dirs:
+        for path in glob.glob(os.path.join(directory, "*.pb")):
             try:
                 encrypted_mtimes.append(os.path.getmtime(path))
             except OSError:
@@ -520,6 +521,16 @@ def check_estimators(say):
       and live_plan("not json") is None, "plan name in a live line")
     t(model_labels(["gemini-4-neon", "gemini-3.7-flash", "gemini-3.6-flash"]) ==
       {"gemini-4-neon": "Neon", "gemini-3.7-flash": "Flash 3.7", "gemini-3.6-flash": "Flash 3.6"}, "model labels")
+    with tempfile.TemporaryDirectory(prefix="agy-t3-check-") as tmp:
+        fake_gem = os.path.join(tmp, "gem")
+        fake_t3 = os.path.join(tmp, "t3")
+        t3_conv = os.path.join(fake_t3, "userdata", "providers", "antigravity", "abc123", "antigravity-acp", "conversations")
+        os.makedirs(t3_conv, exist_ok=True)
+        db_file = os.path.join(t3_conv, "conv.db")
+        with open(db_file, "wb") as fh:
+            fh.write(b"x")
+        t(agb.conversation_files(fake_gem)[0] == [], "custom gemini_home stays isolated from real T3 Code dir")
+        t(agb.conversation_files(fake_gem, t3_home=fake_t3)[0] == [db_file], "t3_home conversations are discovered")
     return ok
 
 

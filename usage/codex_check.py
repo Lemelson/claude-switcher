@@ -386,18 +386,25 @@ def check_split_and_resets(say):
         test(blocked.at(start + 120, 80)["unknownPct"] == 80, f"{key} blocks idle coverage")
     points = [(start, 0, reset), (start + 15, 3, reset), (start + 60, 6, reset), (start + 120, 9, reset)]
     bucket = {"ts": start, "usd": 6, "bucketSec": 60}
-    for rate in (None, 1):
-        for priced in (True, False):
-            a = sa.attribute(points, [{**bucket, "priced": priced}], "7d", 1, rate=rate, bucket_sec=60)
-            first = a.at(start + 15, 3)
-            test(first["unknownPct"] == 3 and first["reason"] == "bucket_boundary",
-                 f"sample-straddling bucket stays unknown (rate={rate}, priced={priced})")
-            if rate and priced:
-                test(a.intervals[2][2:5] == [3, 0, 0] and a.intervals[3][2] == 0,
-                     "only the unreserved sample-straddling spend is eligible once the minute ends")
-    a = sa.attribute(points, [{**bucket, "usd": 3}], "7d", 1, rate=1, bucket_sec=60)
-    test(a.intervals[2][2:5] == [0, 0, 3],
-         "spend that could all have contributed to earlier unknown growth is not counted again")
+    for rate, priced in ((None, True), (None, False), (1, False)):
+        a = sa.attribute(points, [{**bucket, "priced": priced}], "7d", 1, rate=rate, bucket_sec=60)
+        first = a.at(start + 15, 3)
+        test(first["unknownPct"] == 3 and first["reason"] == "bucket_boundary",
+             f"uncalibrated/unpriced sample-straddling bucket stays unknown (rate={rate}, priced={priced})")
+    a = sa.attribute(points, [{**bucket, "priced": True}], "7d", 1, rate=1, bucket_sec=60)
+    first = a.at(start + 15, 3)
+    closed = a.at(start + 60, 6)
+    test(first["youPct"] == 1.5 and first["unknownPct"] == 0.0 and closed["youPct"] == 4.5 and closed["unknownPct"] == 0.0,
+         "calibrated sample-straddling bucket credits its elapsed share and the rest when the minute closes")
+    # Lagged quota step while actively working draws from earlier unspent budget in the same window;
+    # genuine idle growth still goes to Others.
+    lag_samples = [(start, 0, reset), (start + 60, 0, reset), (start + 1200, 10, reset), (start + 3600, 30, reset)]
+    lag_calls = [{"ts": start + 30, "usd": 8}, {"ts": start + 1150, "usd": 2}]
+    lag = sa.attribute(lag_samples, lag_calls, "7d", 1, rate=1)
+    test(lag.at(start + 1200, 10)["youPct"] == 10 and lag.at(start + 1200, 10)["othersPct"] == 0,
+         "active-work quota lag draws from earlier unspent budget in the same window")
+    test(lag.at(start + 3600, 30)["youPct"] == 10 and lag.at(start + 3600, 30)["othersPct"] == 20,
+         "idle jump after active work is still attributed to Others")
     a = sa.attribute(points, [], "7d", 1, bucket_sec=60, ambiguous=[bucket])
     test(a.at(start + 15, 3)["reason"] == "bucket_boundary", "unlabelled minute overlaps the sample boundary")
     a = sa.attribute([(start - 60, 0, reset), (start, 3, reset)], [bucket], "7d", 1, rate=1, bucket_sec=60)

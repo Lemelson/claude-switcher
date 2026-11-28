@@ -193,8 +193,7 @@ def _attribute_segment(out, points, known_start, prev, tail, activity, rate, jit
     methods = set()
     out.segment = []
     last = start
-    remaining = {}
-    reserved = {}
+    used_budget = {}
     unknown_reset = first if known_start is None and prev is not None else None
     idle = known_start is not None
     for i, (ts, raw, _) in enumerate(points):
@@ -206,9 +205,11 @@ def _attribute_segment(out, points, known_start, prev, tail, activity, rate, jit
         ambiguous = list(activity.ambiguous.overlapping(lower, ts, include_lower=include_lower))
         covered = activity.covered(lower, ts, include_lower, ambiguous)
         idle = idle and covered and not local
-        bucket_boundary = (any(activity.straddles(a, b, ts, known_start)
-                               for spans in (local, ambiguous) for _, a, b in spans)
-                           or any(reserved.get(j, 0) > 0 for j, _, _ in local))
+        reset_straddle = any(known_start is not None and a < known_start < b
+                             for spans in (local, ambiguous) for _, a, b in spans)
+        uncalibrated_straddle = any(a < ts < b for _, a, b in ambiguous) or (
+            any(a < ts < b and (not rate or not activity.calls[j].get("priced", True)) for j, a, b in local))
+        bucket_boundary = reset_straddle or uncalibrated_straddle
         unpriced = any(not activity.calls[j].get("priced", True) for j, _, _ in local)
         # For an inferred reset, only activity after its first reading can
         # supply certain budget. Recent activity before that remains ambiguous.
@@ -222,25 +223,35 @@ def _attribute_segment(out, points, known_start, prev, tail, activity, rate, jit
         elif idle or (unknown_reset == ts and covered and not local):
             o, method = delta, "idle"
         elif rate:
-            straddlers = []
-            for j, a, b in local:
-                if (a < start or (unknown_reset is not None and a <= unknown_reset)
-                        or not activity.calls[j].get("priced", True)):
-                    continue
-                balance = remaining.get(j, rate * max(0.0, activity.calls[j].get(activity.spend_key) or 0.0))
-                if a < ts < b:
-                    straddlers.append((j, balance))
-                    continue
-                take = min(delta - y, max(0.0, balance))
-                remaining[j] = balance - take
-                y += take
-            if delta > y:
-                for j, balance in straddlers:
-                    # Unknown growth could already have used this much of the
-                    # bucket. After it closes, only the unreserved part is certain.
-                    hold = min(delta - y, balance)
-                    remaining[j] = balance - hold
-                    reserved[j] = reserved.get(j, 0.0) + hold
+            # While actively working on this Mac (local calls in [lower, ts]), allow unspent budget
+            # from earlier in the same window to absorb provider quota lag/quantization. When idle
+            # (no local calls in [lower, ts]), never let old unspent budget hide genuine outside use.
+            if any(activity.calls[j].get("priced", True) for j, _, _ in local):
+                budget_start = unknown_reset if unknown_reset is not None else start
+                pool = list(activity.local.overlapping(
+                    budget_start, ts, include_lower=(budget_start == known_start)))
+                for j, a, b in pool:
+                    if (a < start or (unknown_reset is not None and a <= unknown_reset)
+                            or not activity.calls[j].get("priced", True)):
+                        continue
+                    if known_start is not None and a < known_start < b:
+                        continue
+                    total_pts = rate * max(0.0, activity.calls[j].get(activity.spend_key) or 0.0)
+                    # For a live bucket still open at `ts`, only the elapsed fraction is eligible now;
+                    # the rest becomes available automatically once the bucket closes.
+                    if a < ts < b:
+                        eligible = total_pts * (ts - a) / (b - a)
+                    else:
+                        eligible = total_pts
+                    already = used_budget.get(j, 0.0)
+                    balance = max(0.0, eligible - already)
+                    if balance <= 0:
+                        continue
+                    take = min(delta - y, balance)
+                    used_budget[j] = already + take
+                    y += take
+                    if delta - y <= 1e-12:
+                        break
             if covered and not (unpriced or bucket_boundary or reset_boundary):
                 o, method = delta - y, "calibrated"
             else:
