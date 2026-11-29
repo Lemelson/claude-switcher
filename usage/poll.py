@@ -7,7 +7,7 @@ without the VPN. When a query is not allowed, the last known value stays, with t
 measured.
 
 Two refresh modes (state.json `accounts[].refresh`):
-  background  accounts that do not need the VPN. Every scheduled pass (every 5 minutes) checks them:
+  background  accounts that do not need the VPN. Every scheduled pass checks them:
               the active one is queried every 5 minutes, the others every 15, whichever account is
               active in Claude. They cannot be queried while the VPN is up (status vpn_mismatch): the
               query would reach claude.ai from the VPN's address. The first pass after the VPN goes

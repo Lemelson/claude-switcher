@@ -171,15 +171,21 @@ def attribute(samples, calls, win, idle_jitter, *, rate=None, pairs=0, resets=()
     across the call itself, or one whose interval starts within the call's grace period."""
     result = Attribution(rate, pairs)
     activity = Activity(calls, bucket_sec, complete, ambiguous, encrypted_mtimes, spend_key, coverage_holes)
+    # Exact timestamps need no per-call FIFO: once eligible, a call never loses budget.
+    # Keep the FIFO for buckets whose available budget grows between readings.
+    exact = None
+    if rate and activity.local.starts == activity.local.ends:
+        exact = list(accumulate((max(0.0, e.get(spend_key) or 0.0) if e.get("priced", True) else 0.0
+                                 for e in activity.calls), initial=0.0))
     tolerance = WEEK_RESET_TOL if win == "7d" else SESSION_RESET_TOL
     for points, start, prev, tail in segments(samples, calib.SPAN[win], tolerance, drop, sorted(resets)):
         if start is not None and start < since:
             start = None
-        _attribute_segment(result, points, start, prev, tail, activity, rate, idle_jitter)
+        _attribute_segment(result, points, start, prev, tail, activity, rate, idle_jitter, exact)
     return result
 
 
-def _attribute_segment(out, points, known_start, prev, tail, activity, rate, jitter):
+def _attribute_segment(out, points, known_start, prev, tail, activity, rate, jitter, exact):
     first = points[0][0]
     baseline = known_start is None and prev is None
     start = known_start if known_start is not None else (prev if prev is not None else first)
@@ -195,6 +201,11 @@ def _attribute_segment(out, points, known_start, prev, tail, activity, rate, jit
     last = start
     used_budget = {}
     unknown_reset = first if known_start is None and prev is not None else None
+    budget_start = unknown_reset if unknown_reset is not None else start
+    include_budget_start = budget_start == known_start
+    if exact is not None:
+        lower_bound = bisect_left if include_budget_start else bisect_right
+        exact_start = lower_bound(activity.local.starts, budget_start)
     idle = known_start is not None
     for i, (ts, raw, _) in enumerate(points):
         lower = last - G
@@ -226,32 +237,27 @@ def _attribute_segment(out, points, known_start, prev, tail, activity, rate, jit
             # While actively working on this Mac (local calls in [lower, ts]), allow unspent budget
             # from earlier in the same window to absorb provider quota lag/quantization. When idle
             # (no local calls in [lower, ts]), never let old unspent budget hide genuine outside use.
-            if any(activity.calls[j].get("priced", True) for j, _, _ in local):
-                budget_start = unknown_reset if unknown_reset is not None else start
-                pool = list(activity.local.overlapping(
-                    budget_start, ts, include_lower=(budget_start == known_start)))
-                for j, a, b in pool:
-                    if (a < start or (unknown_reset is not None and a <= unknown_reset)
-                            or not activity.calls[j].get("priced", True)):
-                        continue
-                    if known_start is not None and a < known_start < b:
-                        continue
-                    total_pts = rate * max(0.0, activity.calls[j].get(activity.spend_key) or 0.0)
-                    # For a live bucket still open at `ts`, only the elapsed fraction is eligible now;
-                    # the rest becomes available automatically once the bucket closes.
-                    if a < ts < b:
-                        eligible = total_pts * (ts - a) / (b - a)
-                    else:
-                        eligible = total_pts
-                    already = used_budget.get(j, 0.0)
-                    balance = max(0.0, eligible - already)
-                    if balance <= 0:
-                        continue
-                    take = min(delta - y, balance)
-                    used_budget[j] = already + take
-                    y += take
-                    if delta - y <= 1e-12:
-                        break
+            if delta > 0 and any(activity.calls[j].get("priced", True) for j, _, _ in local):
+                if exact is not None:
+                    stop = bisect_right(activity.local.starts, ts, lo=exact_start)
+                    y = min(delta, max(0.0, rate * (exact[stop] - exact[exact_start]) - totals[0]))
+                else:
+                    for j, a, b in activity.local.overlapping(budget_start, ts, include_lower=include_budget_start):
+                        if (a < start or (unknown_reset is not None and a <= unknown_reset)
+                                or not activity.calls[j].get("priced", True)):
+                            continue
+                        total_pts = rate * max(0.0, activity.calls[j].get(activity.spend_key) or 0.0)
+                        # An open bucket can explain only the portion that elapsed before the reading.
+                        eligible = total_pts * (ts - a) / (b - a) if a < ts < b else total_pts
+                        already = used_budget.get(j, 0.0)
+                        balance = max(0.0, eligible - already)
+                        if balance <= 0:
+                            continue
+                        take = min(delta - y, balance)
+                        used_budget[j] = already + take
+                        y += take
+                        if delta - y <= 1e-12:
+                            break
             if covered and not (unpriced or bucket_boundary or reset_boundary):
                 o, method = delta - y, "calibrated"
             else:

@@ -139,7 +139,7 @@ def scan(home=GEMINI_HOME, cache_path=SCAN_CACHE, t3_home=None):
     Two cache layers in DATA: `antigravity-scan.json` keeps the raw rows of every conversation
     database with its signature (size and mtime of the .db and its -wal), so only changed databases
     are read again; `antigravity-scan-calls.json` keeps the merged result (copies dropped, each call
-    priced by summarize() on its own local date) under the signature of all files. When nothing changed,
+    priced on its own local date) under the signature of all files. When nothing changed,
     only the second file is loaded. Prices depend on the call's date, not on today, so a cached price
     stays right; an edit of antigravity_beta.py (the parser or the price table) invalidates both."""
     t0 = time.time()
@@ -197,8 +197,7 @@ def scan(home=GEMINI_HOME, cache_path=SCAN_CACHE, t3_home=None):
     events, stats["copiesDropped"] = agb.dedupe(raw)
     stats["outputCheckFailed"] = sum(bool(ev["outputCheckFailed"]) for ev in events)
     stats["encryptedPbFiles"] = len(pb)
-    r = agb.summarize(events, stats, time.time(), 1)   # sets ev["usd"], ev["day"] and stats["timeSources"]
-    stats["historySpan"] = r["historySpan"]
+    stats["historySpan"] = agb.price_events(events, stats)
     events = [{k: ev[k] for k in CALL_FIELDS} for ev in events]
     _save(calls_path, {"key": key, "stats": stats, "events": [[ev[k] for k in CALL_FIELDS] for ev in events]})
     stats.update(file_coverage)
@@ -324,7 +323,8 @@ def block(con, now=None, *, timeline_inputs=None):
     try:
         info = build(con, now, timeline_inputs=timeline_inputs)
         c = info["coverage"]
-        return info, {"ms": round((time.time() - t0) * 1000), "scan": "cached" if c["scanCached"] else
+        return info, {"ms": round((time.time() - t0) * 1000), "scanMs": c["scanMs"],
+                      "scan": "cached" if c["scanCached"] else
                       f"read {c['scanRescannedFiles']} files", "calls": c["calls"],
                       "rates": sorted(info["rates"])}
     except Exception as e:

@@ -35,7 +35,7 @@ def record_incomplete(con, holes, now):
     recent = sorted({tuple(span) for span in (*core.kv_get(con, INCOMPLETE_KEY, []), *holes)})
     merged = []
     for start, end in recent:
-        if end <= now - 16 * 86400:  # eight days of timeline plus one quota window and grace
+        if end < now - core.OVERVIEW_KEEP - 8 * 86400:  # another weekly window plus grace
             continue
         if merged and start < merged[-1][1]:
             merged[-1][1] = max(end, merged[-1][1])
@@ -89,6 +89,7 @@ def scan(con, verbose=False):
         todo.append((getattr(st, "st_birthtime", st.st_mtime), p, st.st_size))
     todo.sort()  # oldest files first: the original response comes before its copies
     n_rows = n_hits = n_bytes = 0
+    oldest = now
     for born, p, size in todo:
         k = known.get(p)
         if k:
@@ -139,6 +140,7 @@ def scan(con, verbose=False):
             if isinstance(q, dict) and q.get("status") == "rejected":
                 hits.append((f"{sid}:{r.get('uuid')}", t, q.get("rateLimitType"), q.get("resetsAt"),
                              sid, parent, entry, json.dumps(q, ensure_ascii=False)))
+                oldest = min(oldest, t)
             msg = r.get("message") or {}
             u = msg.get("usage")
             if not isinstance(u, dict):
@@ -157,6 +159,7 @@ def scan(con, verbose=False):
             key = f"{msg.get('id')}|{r.get('requestId')}" if msg.get("id") else f"{sid}:{r.get('uuid')}"
             batch.append((key, t, model, inp, out, cw5, cw1h, cr, fast,
                           core.cost(model, inp, out, cw5, cw1h, cr, fast), sid, parent, fid, entry, is_sub))
+            oldest = min(oldest, t)
         fh.close()
         if batch:
             con.executemany(UPSERT, batch)
@@ -171,7 +174,7 @@ def scan(con, verbose=False):
         n_bytes += pos - off
         con.commit()
     return {"files": len(todo), "rows": n_rows, "hits": n_hits, "mb": round(n_bytes / 1e6, 1),
-            "unreadableFiles": unreadable, "malformedUsageLines": malformed}
+            "unreadableFiles": unreadable, "malformedUsageLines": malformed, "oldestEntry": oldest}
 
 
 def attribute(con, since=None):
@@ -194,21 +197,20 @@ def attribute(con, since=None):
     for table in ("rows", "hits"):
         where = "WHERE (how IS NULL OR how != 'meta')" + (f" AND ts >= {int(since)}" if since else "")
         upd = []
-        for key, ts, sid, parent, entry in con.execute(f"SELECT key,ts,sid,parent,entry FROM {table} {where}"):
+        for key, ts, sid, parent, entry, prior_acc, prior_how in con.execute(
+                f"SELECT key,ts,sid,parent,entry,acc,how FROM {table} {where}"):
             a = sess.get(sid) or sess.get(parent)
             if a:
-                upd.append((a, "meta", key))
+                how = "meta"
             elif entry == "claude-desktop":
                 a = by_time(ts)
-                upd.append((a or "unknown", "time" if a else "none", key))
+                a, how = (a, "time") if a else ("unknown", "none")
             else:
                 a = cli_by_time(ts)
-                if a:
-                    upd.append((a, "cli-time", key))
-                else:
-                    upd.append((f"cli:{entry}", "other", key))
-        con.executemany(f"UPDATE {table} SET acc=?, how=? WHERE key=? AND (acc IS NOT ? OR how IS NOT ?)",
-                        [(a, h, k, a, h) for a, h, k in upd])
+                a, how = (a, "cli-time") if a else (f"cli:{entry}", "other")
+            if (a, how) != (prior_acc, prior_how):
+                upd.append((a, how, key, prior_acc, prior_how))
+        con.executemany(f"UPDATE {table} SET acc=?, how=? WHERE key=? AND acc IS ? AND how IS ?", upd)
         changed += len(upd)
     con.commit()
     return changed

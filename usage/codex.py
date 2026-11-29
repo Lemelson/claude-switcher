@@ -891,7 +891,8 @@ def block(con, now=None, *, timeline_inputs=None):
     try:
         info = build(con, now, timeline_inputs=timeline_inputs)
         c = info["coverage"]
-        return info, {"ms": round((time.time() - t0) * 1000), "scan": "cached" if c["scanCached"] else
+        return info, {"ms": round((time.time() - t0) * 1000), "scanMs": c["scanMs"],
+                      "scan": "cached" if c["scanCached"] else
                       f"read {c['scanRescannedFiles']} files", "calls": c["calls"],
                       "rates": sorted(info["rates"])}
     except Exception as e:

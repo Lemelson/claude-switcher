@@ -254,6 +254,25 @@ def open_ro(path, tmpdir):
     return sqlite3.connect(f"file:{path}?mode=ro&immutable=1", uri=True), False
 
 
+def step_times(con):
+    by_index, by_uuid = {}, {}
+    for idx, md in con.execute("SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL"):
+        try:
+            t = u = None
+            for fn, wt, v in pb_fields(md):
+                if fn == 1 and wt == 2:
+                    t = pb_timestamp(v)
+                elif fn == 12 and wt == 2:
+                    u = pb_text(v)
+        except ValueError:
+            continue
+        if t:
+            by_index[idx] = t
+            if u:
+                by_uuid[u] = min(t, by_uuid.get(u, t))
+    return by_index, by_uuid
+
+
 def read_db(path, tmpdir, stats):
     """Yields one dict per generation row that carries usage."""
     con, copied = open_ro(path, tmpdir)
@@ -264,24 +283,7 @@ def read_db(path, tmpdir, stats):
             stats["dbWithoutGenMetadata"] += 1
             return
         conv = os.path.basename(path)[:-3]
-        step_ts, uuid_ts = {}, {}
-        if "steps" in tables:
-            for idx, md in con.execute("SELECT idx, metadata FROM steps"):
-                if not md:
-                    continue
-                try:
-                    t = u = None
-                    for fn, wt, v in pb_fields(md):
-                        if fn == 1 and wt == 2:
-                            t = pb_timestamp(v)
-                        elif fn == 12 and wt == 2:
-                            u = pb_text(v)
-                except ValueError:
-                    continue
-                if t:
-                    step_ts[idx] = t
-                    if u:
-                        uuid_ts[u] = min(t, uuid_ts.get(u, t))
+        step_ts, uuid_ts = None, {}
         conv_ts = None
         if "trajectory_metadata_blob" in tables:
             for (blob,) in con.execute("SELECT data FROM trajectory_metadata_blob"):
@@ -302,6 +304,9 @@ def read_db(path, tmpdir, stats):
                 continue
             ts, src = ev.pop("ts"), "row"
             if ts is None:
+                # Current rows already carry a timestamp, so most databases never need the steps table.
+                if step_ts is None:
+                    step_ts, uuid_ts = step_times(con) if "steps" in tables else ({}, {})
                 ts = min((step_ts[s] for s in ev["steps"] if s in step_ts), default=None)
                 src = "steps"
             if ts is None and ev["uuid"] in uuid_ts:
@@ -460,10 +465,20 @@ def add(acc, ev):
     acc["timeEstimated"] += ev["timeSource"] not in ("row", "steps")
 
 
-def summarize(events, stats, now, days_shown):
+def price_events(events, stats):
+    sources = stats["timeSources"] = {}
+    first = last = None
     for ev in events:
-        ev["day"] = datetime.fromtimestamp(ev["ts"]).strftime("%Y-%m-%d")
-        ev["usd"] = cost_usd(ev["priceAs"], ev["day"], ev["input"], ev["cacheRead"], ev["cacheWrite"], ev["output"])
+        day = ev["day"] = datetime.fromtimestamp(ev["ts"]).strftime("%Y-%m-%d")
+        ev["usd"] = cost_usd(ev["priceAs"], day, ev["input"], ev["cacheRead"], ev["cacheWrite"], ev["output"])
+        source = ev["timeSource"]
+        sources[source] = sources.get(source, 0) + 1
+        first, last = min(first or day, day), max(last or day, day)
+    return [first, last] if first is not None else None
+
+
+def summarize(events, stats, now, days_shown):
+    span = price_events(events, stats)
     today0 = time.mktime(time.localtime(now)[:3] + (0, 0, 0, 0, 0, -1))
     windows = {"today": today0, "7d": now - 7 * 86400, "30d": now - 30 * 86400, "all": 0}
     totals = {w: {"all": blank(), "models": {}} for w in windows}
@@ -490,10 +505,6 @@ def summarize(events, stats, now, days_shown):
         m["priceChanges"] = [] if k is None else [
             {"from": since, "input": p[0], "output": p[1], "cacheRead": p[2]} for since, *p in PRICES[k] if since > today]
         m["priceConfirmed"] = k is not None and k not in UNCONFIRMED
-    stats["timeSources"] = {}
-    for ev in events:
-        stats["timeSources"][ev["timeSource"]] = stats["timeSources"].get(ev["timeSource"], 0) + 1
-    span = [min(e["day"] for e in events), max(e["day"] for e in events)] if events else None
     for d in [*daily.values(), *totals.values()]:
         for acc in [d["all"], *d["models"].values()]:
             acc["usd"] = round(acc["usd"], 4)

@@ -9,7 +9,7 @@ Built on 23 November 2026. It extends Claude Switcher: it shows the limits of al
 | Code | this folder (`usage/`) |
 | Database, summary, pass log | `~/Library/Application Support/ClaudeSwitcher/usage/` (`usage.db`, `state.json`, `tick.log`) |
 | Program that reads the saved login | `~/Library/Application Support/ClaudeSwitcher/usage/bin/claude-limits-helper` |
-| Autostart every 5 minutes | `~/Library/LaunchAgents/com.lemelson.claude-usage.plist` |
+| Autostart every 2 minutes | `~/Library/LaunchAgents/com.lemelson.claude-usage.plist` |
 | Summary page | `usage/dashboard.html` (rebuilt on every pass) |
 | CodexBar settings | `~/.codexbar/config.json`, keys `claudeSwapEnabled`, `claudeSwapExecutablePath` under the `claude` provider; copy of the previous settings: `config.json.bak-2026-11-23` |
 
@@ -25,6 +25,12 @@ Built on 23 November 2026. It extends Claude Switcher: it shows the limits of al
 - `tick.py` is one full pass; this is what the autostart runs.
 
 ## Commands
+
+```bash
+/opt/homebrew/bin/python3 usage/install_launch_agent.py
+```
+
+This installs or reloads the per-user LaunchAgent at normal CPU and I/O priority. Its 120-second interval applies to local collection. The rules and minimum intervals in `poll.py` still govern Claude quota requests.
 
 ```bash
 /opt/homebrew/bin/python3 usage/tick.py --force
@@ -48,7 +54,9 @@ Restore CodexBar to how it was: remove the three `claudeSwap*` keys from `~/.cod
 
 ## On-demand refresh and the custom CodexBar build (23.11.2026)
 
-- `tick.py --refresh` queries the limits immediately, but no more than once per 45 seconds per account; accounts are queried in parallel and a pass takes 2-3 seconds. The custom CodexBar build runs it every time its menu opens. The VPN rule applies as always.
+- `tick.py --refresh` queries the limits when CodexBar opens, at most once per 45 seconds per account. If another pass keeps the lock for 5 seconds, it exits with status 75 and the menu can use the next published summary. Account switches keep their own longer wait. The VPN rule applies as always.
+- `tick.log` reports wall time in `sec`, per-stage timings in `stepMs` and provider timings in the Codex and Antigravity entries. `state.json` is replaced atomically; `quotaImportedThrough` lets CodexBar see which live readings the pass already processed.
+- Overview Limits offers `24h`, `72h`, `7d`, `14d` and `30d`. The two longer grids use 3-hour and 6-hour steps, with 113 and 121 points. The full collector pass rebuilds the provider inputs with 31 days of history. During migration a Codex-only refresh can still display the shorter ranges from an older cache.
 - The `state.json` summary (schema 3) gained: the progress of each window for the chart (`windows.*.series`), my spend per weekly window (`weeks`), spend per model in the weeks of the limit chart (`drift[].spend`), the time of the last server answer (`lastMeasuredAt`), the path to the collector (`collector`).
 - `cswap` gives CodexBar short account names in English.
 - The owner's own account names: `account-names.json` in the data folder, `{"<account uuid>": "Label"}` (the full Switcher name or the derived short name also work as keys). `core.accounts()` puts the label into `short`, which every page, `cswap` and `tick.log` show. The file lives outside the repository; without it the short name is derived from the Switcher name as before.
@@ -86,7 +94,7 @@ Each row now says how far the weekly limit went that week from all sources, and 
 
 ### Limit readings in the background
 
-- `accounts[].refresh`: `"background"` for every account that does not need the VPN. The 5-minute pass queries them by itself whichever account is active in Claude: the active one every 5 minutes, the others every 15 (`accounts[].refreshEverySec` = 300 or 900). No account switch, no VPN change, no write to the Keychain or to the Claude Code login: the helper only reads the saved `Cookies`.
+- `accounts[].refresh`: `"background"` for every account that does not need the VPN. The next scheduled pass queries an account when its interval has elapsed, 5 minutes for the active account and 15 for the others (`accounts[].refreshEverySec` = 300 or 900). The helper only reads the saved `Cookies`.
 - `"manual"` for the VPN-only account (`refreshEverySec` null). It is queried only while it is the active account in Claude and the VPN is up, so only while the owner works in it (then every 5 minutes and on every menu opening). Otherwise it is not queried at all, not even by `--force` or `--refresh`, and keeps its last reading; the pass logs it as `manual_idle`. The owner decided this: a background query must never reach that account from a wrong address.
 - While the VPN is up, the background accounts cannot be queried: every connection of the Mac, the helper's too, leaves through the VPN, so claude.ai would see those accounts from the VPN's address, the same address the VPN-only account uses. The helper refuses (status `vpn_mismatch`, written to `polls` at most once per 15 minutes), the account keeps its last reading, and the first pass after the VPN goes down (within 5 minutes) queries it again. The page can tell this case from `vpnUp: true` plus `lastPoll.status == "vpn_mismatch"`; the age of the reading is `windows.*.measuredAt`.
 - On demand: `tick.py --refresh` (the CodexBar menu) queries the same accounts as the scheduled pass, under the same rules, but right away and at most once per 45 seconds per account.

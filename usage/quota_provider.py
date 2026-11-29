@@ -915,8 +915,8 @@ def build_common(p, con, now, events, models, plan_seen=None, since=None, *,
                 "unlabelledUsed": tags is None or "" in tags}
     ms = ModelSpend(cal, min(t0, t_dr) - 86400, qkey)
     ms_api = ModelSpend(cal, min(t0, t_dr) - 86400) if qkey != "usd" else ms
-    resets = sorted(ts for ts in resets if ts <= now and ts >= (since or 0))
-    st = {win: stretches(p, mem, ms, win, t0, resets) for win in ("7d", "5h")}
+    current_resets = sorted(ts for ts in resets if ts <= now and ts >= (since or 0))
+    st = {win: stretches(p, mem, ms, win, t0, current_resets) for win in ("7d", "5h")}
     info["rates"] = {win: r for win in ("7d", "5h") if (r := estimate(p, st[win], win))}
     quota_rates = {win: r["pct_per_usd"] for win, r in info["rates"].items()}
     splits = {}
@@ -926,14 +926,26 @@ def build_common(p, con, now, events, models, plan_seen=None, since=None, *,
         splits[win] = split_attrib.attribute(
             samples, cal if attribution_calls is None else attribution_calls, win,
             1.0 if p.acc == "codex" else JITTER, rate=quota_rates.get(win), pairs=r.get("pairsUsed", 0),
-            resets=resets, spend_key=qkey, bucket_sec=60 if p.acc == "codex" else 0,
+            resets=current_resets, spend_key=qkey, bucket_sec=60 if p.acc == "codex" else 0,
             complete=complete, ambiguous=ambiguous, encrypted_mtimes=encrypted_mtimes, since=since or 0)
         if samples:
             align_window(p, mem, win, info["windows"].setdefault(win, {}), samples[-1], splits[win], sp, now,
-                         resets[-1] if resets else None)
+                         current_resets[-1] if current_resets else None)
         else:
             info["windows"].pop(win, None)
     if weekly_intervals is not None:
+        if since and since > now - core.OVERVIEW_KEEP:
+            # Earlier plans have no comparable rate. Keep their observed growth as Unknown
+            # and stop at the plan boundary so the chart never prices it at today's rate.
+            oldest = now - core.OVERVIEW_KEEP - calib.SPAN["7d"] - split_attrib.G
+            previous = sorted((r for r in merged_samples(p, con)
+                               if r[1] == "7d" and oldest <= r[2] < min(since, now + 1) and r[5] != "start"),
+                              key=lambda r: (r[2], {"poll": 1, "live": 2}.get(r[5], 0), r[5]))
+            points = {r[2]: tuple(r[2:5]) for r in previous}
+            earlier = split_attrib.attribute(
+                list(points.values()), [], "7d", 1.0, complete=False,
+                resets=[ts for ts in resets if oldest <= ts < since and ts <= now], since=oldest, drop=DROP_PTS)
+            weekly_intervals.extend(earlier.intervals)
         weekly_intervals.extend(splits["7d"].intervals)
     for win, r in info["rates"].items():
         if qkey == "usd":
@@ -964,7 +976,7 @@ def build_common(p, con, now, events, models, plan_seen=None, since=None, *,
     info["sessionPctOfWeek"] = round(100 / ses["perWeek"], 2) if ses else None
     clusters = week_clusters(p, mem)
     info["weeks"] = observed_weeks(p, mem, sp, now, info["windows"].get("7d"), fam, clusters=clusters, since=since,
-                                   resets=resets)
+                                   resets=current_resets)
     info["drift"] = drift(p, mem, sp, ms, ms_api, [c for c in clusters if c[0] >= t_dr - 120], t_dr)
     mem.close()
 

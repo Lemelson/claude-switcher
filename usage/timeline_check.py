@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -13,6 +14,7 @@ from unittest.mock import patch
 
 import calib
 import core
+import quota_provider
 import split_attrib as sa
 import tick
 import timeline
@@ -35,10 +37,10 @@ class TimelineCheck(unittest.TestCase):
                       [start + 1800, start + 3600, 0, 3, 2, 0]],
             "spend": [[start + 900, 4.125, 90]],
         }
-        cache = {"builtAt": now, "partial": False, "accounts": [account],
+        cache = {"builtAt": now, "retentionSec": timeline.KEEP, "partial": False, "accounts": [account],
                  "unattributed": [[start + 3600, 1.25, 10]]}
         got = timeline.overview({"codex": cache}, now)
-        self.assertEqual([len(r["combined"]["quota"]) for r in got["ranges"].values()], [97, 145, 169])
+        self.assertEqual([len(r["combined"]["quota"]) for r in got["ranges"].values()], [97, 145, 169, 113, 121])
         span = got["ranges"]["24h"]
         rows = span["accounts"]["codex:a"]["quota"]
         self.assertEqual(rows[0], [0, 0, 0, 0])
@@ -94,6 +96,112 @@ class TimelineCheck(unittest.TestCase):
         self.assertEqual(res["combined"]["totalOthersUsd"], 38)
         self.assertEqual(res["combined"]["totalYouTokens"], 300)
 
+    def test_long_ranges_include_older_claude_spend_and_quota(self):
+        now = 1795861532
+        day = 86400
+        con = sqlite3.connect(":memory:")
+        self.addCleanup(con.close)
+        with con:
+            con.executescript(core.SCHEMA)
+            for age, dollars in [(31, 50), (29, 29), (13, 13), (6, 6)]:
+                ts = now - age * day
+                con.execute("INSERT INTO rows(key,ts,model,cost,inp,acc) VALUES(?,?,?,?,?,?)",
+                            (str(age), ts, "claude-opus-5", dollars, 10, "a"))
+                con.executemany("INSERT INTO samples VALUES(?,?,?,?,?,?)", [
+                    ("a", "7d", ts - 60, 0, ts + day, "poll"),
+                    ("a", "7d", ts + 60, 10, ts + day, "poll"),
+                ])
+            cache = timeline.claude_input(con, [{"uuid": "a"}], now)
+        ranges = timeline.overview({"claude": cache}, now)["ranges"]
+        for key, days, dollars, tokens, quota in (("7d", 7, 6, 10, .10),
+                                                 ("14d", 14, 19, 20, .20),
+                                                 ("30d", 30, 48, 30, .30)):
+            span = ranges[key]
+            self.assertEqual((span["from"], span["to"]), (now - days * day, now))
+            self.assertEqual(span["combined"]["totalYouUsd"], dollars)
+            self.assertEqual(span["combined"]["totalYouTokens"], tokens)
+            self.assertAlmostEqual(sum(span["combined"]["quota"][-1][:3]), quota)
+
+    def test_legacy_short_cache_is_not_used_for_long_ranges(self):
+        now = 1795861532
+        con = sqlite3.connect(":memory:")
+        self.addCleanup(con.close)
+        with con:
+            con.executescript(core.SCHEMA)
+            cache = timeline.provider_input(now, [
+                timeline.account_input("claude", {"uuid": "a"}, [], [(now - 60, 7, 10)], now)])
+            cache.pop("retentionSec", None)
+            core.kv_set(con, "timeline_provider:claude", cache)
+            state = {}
+            timeline.publish(con, state, now, {}, codex_only=True)
+            self.assertEqual(state["overviewTimeline"]["ranges"]["7d"]["combined"]["totalYouUsd"], 7)
+            self.assertNotIn("30d", state["overviewTimeline"]["ranges"])
+            timeline.publish(con, state, now, {}, claude_complete=True)
+            self.assertIn("30d", list(state["overviewTimeline"]["ranges"]))
+            self.assertEqual(core.kv_get(con, "timeline_provider:claude")["retentionSec"], 31 * 86400)
+
+    def test_weekly_quota_from_an_older_plan_remains_unknown(self):
+        now = 1795861532
+        day = 86400
+        old = now - 16 * day
+        since = now - 10 * day
+        con = sqlite3.connect(":memory:")
+        self.addCleanup(con.close)
+        con.executescript(core.SCHEMA)
+        con.executemany("INSERT INTO samples VALUES(?,?,?,?,?,?)", [
+            ("codex", "7d", old, 0, old + 7 * day, "live"),
+            ("codex", "7d", old + 900, 12, old + 7 * day, "live"),
+            ("codex", "7d", old + 900, 15, old + 7 * day, "codexbar"),
+            ("codex", "7d", since, 0, since + 7 * day, "live"),
+            ("codex", "7d", since + 900, 5, since + 7 * day, "live"),
+        ])
+        intervals = []
+        info = quota_provider.build_common(tick.codex.P, con, now, [], {}, since=since, weekly_intervals=intervals)
+        account = timeline.account_input("codex", info, intervals, [], now)
+        cache = timeline.provider_input(now, [account])
+        data = timeline.overview({"codex": cache}, now)["ranges"]
+        self.assertEqual(data["30d"]["combined"]["quota"][-1][:3], [0, .05, .12])
+        self.assertEqual(data["14d"]["combined"]["quota"][-1][:3], [0, .05, 0])
+
+    def test_refresh_assigns_a_newly_discovered_old_claude_log(self):
+        now = 1795861532
+        ts = now - 20 * 86400
+        with tempfile.TemporaryDirectory() as directory:
+            data = Path(directory)
+            projects = data / "projects"
+            projects.mkdir()
+            (projects / "session.jsonl").write_text(json.dumps({
+                "type": "assistant", "timestamp": datetime.fromtimestamp(ts, timezone.utc).isoformat(),
+                "sessionId": "session", "message": {
+                    "model": "claude-opus-5", "id": "message", "usage": {"input_tokens": 2000},
+                },
+            }, separators=(",", ":")) + "\n")
+            with (patch.multiple(core, DATA=directory, DB=str(data / "usage.db"), PROJECTS=str(projects)),
+                  patch.object(core, "session_accounts", return_value={"session": "a"}),
+                  patch.object(core, "switch_timeline", return_value=[]),
+                  patch.object(core, "cli_switch_timeline", return_value=[]),
+                  patch.object(tick.time, "time", return_value=now),
+                  patch.object(sys, "argv", ["tick.py", "--refresh"]),
+                  patch.multiple(tick, antigravity=None, codex=None, history_import=None),
+                  patch.object(tick.poll, "poll", return_value=[]),
+                  patch.object(tick.calib, "analyse", return_value={"generatedAt": now, "accounts": [{"uuid": "a"}]}),
+                  patch("report.write")):
+                tick.main()
+            state = json.loads((data / "state.json").read_bytes())
+            span = state["overviewTimeline"]["ranges"]["30d"]
+            self.assertEqual(span["accounts"]["claude:a"]["tokensYou"], 2000)
+            self.assertEqual(span["combined"]["totalYouUsd"], .01)
+
+    def test_busy_menu_refresh_exits_with_retryable_status(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(core, "DATA", directory):
+            with open(Path(directory) / "tick.lock", "w") as owner, open(Path(directory) / "tick.lock", "w") as contender:
+                tick.fcntl.flock(owner, tick.fcntl.LOCK_EX | tick.fcntl.LOCK_NB)
+                with patch.object(tick.time, "sleep"), patch.object(tick.time, "monotonic", side_effect=[0, 60]):
+                    with self.assertRaises(SystemExit) as result:
+                        tick.run_locked(contender, True, False, None, False)
+                self.assertEqual(result.exception.code, 75)
+            self.assertEqual(json.loads((Path(directory) / "tick.log").read_text())["skipped"], "locked")
+
     def test_switch_refreshes_only_codex_and_does_not_count_its_top_level_block(self):
         now = 1795861532
         start = now - 86400
@@ -110,7 +218,8 @@ class TimelineCheck(unittest.TestCase):
                 cached = [core.kv_get(con, key) for key in keys]
                 state_file = data / "state.json"
                 state_file.write_text(json.dumps({"schema": 4, "generatedAt": now - 10, "accounts": [{"uuid": "claude"}],
-                                                  "claude24h": {"usd": 5}, "antigravity": {"usd24h": 8}}))
+                                                  "claude24h": {"usd": 5}, "antigravity": {"usd24h": 8},
+                                                  "quotaImportedThrough": {"antigravity": now - 10, "codex": now - 10}}))
 
                 def fresh_codex(con, ts, *, timeline_inputs):
                     blocks = [{"uuid": "local", "usd24h": 7}, {"uuid": "shared", "usd24h": 0}]
@@ -135,6 +244,7 @@ class TimelineCheck(unittest.TestCase):
 
                 st = json.loads(state_file.read_text())
                 self.assertEqual(st["schema"], 4)
+                self.assertEqual(st["quotaImportedThrough"], {"antigravity": now - 10, "codex": now})
                 overview = st["overviewTimeline"]
                 self.assertEqual(overview["asOf"], now)
                 self.assertEqual([core.kv_get(con, key) for key in keys], cached)

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from bisect import bisect_left
+from functools import lru_cache
 import math
 
 import calib
@@ -10,8 +12,13 @@ import scan
 import split_attrib as sa
 
 PROVIDERS = ("claude", "codex", "antigravity")
-RANGES = {"24h": (86400, 900), "72h": (3 * 86400, 1800), "7d": (7 * 86400, 3600)}
-KEEP = 8 * 86400
+RANGES = {
+    "24h": (86400, 900), "72h": (3 * 86400, 1800), "7d": (7 * 86400, 3600),
+    "14d": (14 * 86400, 3 * 3600), "30d": (30 * 86400, 6 * 3600),
+}
+KEEP = core.OVERVIEW_KEEP
+CONTEXT = KEEP + calib.SPAN["7d"] + sa.G
+LEGACY_KEEP = 8 * 86400
 MAX_GAP = 7200
 CACHE_MAX_AGE = 15 * 60
 
@@ -45,13 +52,13 @@ def account_input(provider, info, intervals, spend, now):
 
 
 def provider_input(now, accounts, unattributed=(), *, partial=False):
-    return {"builtAt": now, "partial": bool(partial), "accounts": accounts,
+    return {"builtAt": now, "retentionSec": KEEP, "partial": bool(partial), "accounts": accounts,
             "unattributed": _spend_rows(unattributed, now)}
 
 
 def claude_input(con, accounts, now, complete=True):
     """Read Claude's full samples, weekly limit hits, and individual log costs from usage.db."""
-    since = now - KEEP - calib.SPAN["7d"] - sa.G
+    since = now - CONTEXT
     holes = [(a, b) for a, b in core.kv_get(con, scan.INCOMPLETE_KEY, []) if a <= now and b >= since]
     ids = {a["uuid"] for a in accounts}
     local, quota_calls = defaultdict(list), defaultdict(list)
@@ -65,11 +72,12 @@ def claude_input(con, accounts, now, complete=True):
         elif acc in (None, "unknown") or acc.startswith("cli:"):
             ambiguous.append({"ts": ts})
     result = []
+    family = lru_cache(maxsize=None)(core.family)
     for a in accounts:
         uid = a["uuid"]
         k = a.get("kFable") or 1.0
         rate = (a.get("rates", {}).get("7d") or {})
-        calls = [{"ts": ts, "usd": None if usd is None else usd * (k if core.family(model) == "fable" else 1),
+        calls = [{"ts": ts, "usd": None if usd is None else usd * (k if family(model) == "fable" else 1),
                   "priced": usd is not None} for ts, model, usd in quota_calls[uid]]
         pts = sa.samples_from(con, uid, "7d", now, since, with_hits=True)
         attr = sa.attribute(pts, calls, "7d", 1.0, rate=rate.get("pct_per_usd"), pairs=rate.get("pairs", 0),
@@ -82,13 +90,12 @@ def claude_input(con, accounts, now, complete=True):
 def _spend_curve(rows, start, grid):
     dollars, tokens = 0.0, 0
     result = [0.0]
-    i = 0
+    i = bisect_left(rows, [start])
     for t in grid[1:]:
         while i < len(rows) and rows[i][0] <= t:
             ts, usd, tok = rows[i]
-            if ts >= start:
-                dollars += usd
-                tokens += tok
+            dollars += usd
+            tokens += tok
             i += 1
         result.append(dollars)
     return result, tokens
@@ -183,12 +190,15 @@ def _range(caches, accounts, now, duration, step):
 
 def overview(caches, now):
     ordered = [a for provider in PROVIDERS for a in (caches.get(provider) or {}).get("accounts", ())]
+    # A Codex-only switch can still reuse the old snapshots for the short ranges during migration.
+    # Leave the long ranges unavailable until each retained provider cache has been rebuilt.
+    retention = min((c.get("retentionSec", LEGACY_KEEP) for c in caches.values()), default=KEEP)
     return {"version": 1, "asOf": now, "quotaWindow": "7d",
             "providers": {p: {"builtAt": caches[p]["builtAt"], "partial": caches[p]["partial"]}
                           if p in caches else {"builtAt": None, "partial": True} for p in PROVIDERS},
             "accounts": [a["meta"] for a in ordered],
             "ranges": {name: _range(caches, ordered, now, duration, step)
-                       for name, (duration, step) in RANGES.items()}}
+                       for name, (duration, step) in RANGES.items() if duration <= retention}}
 
 
 def _integer(value):
@@ -209,6 +219,7 @@ def _valid_spend(rows):
 def _validate_cache(provider, cache, now):
     """Validate the inputs before combining them with any other provider."""
     if (not isinstance(cache, dict) or not _integer(cache.get("builtAt")) or cache["builtAt"] > now
+            or cache.get("retentionSec", LEGACY_KEEP) not in (LEGACY_KEEP, KEEP)
             or type(cache.get("partial")) is not bool or not isinstance(cache.get("accounts"), list)
             or not _valid_spend(cache.get("unattributed"))):
         raise ValueError("invalid timeline provider cache")

@@ -18,6 +18,7 @@ SWITCHER_DIR = f"{HOME}/Library/Application Support/ClaudeSwitcher"
 SWLOG = f"{HOME}/Library/Logs/ClaudeSwitcher/switcher.log"
 DATA = f"{SWITCHER_DIR}/usage"
 DB = f"{DATA}/usage.db"
+OVERVIEW_KEEP = 31 * 86400
 CODEXBAR_HISTORY = f"{HOME}/Library/Application Support/com.steipete.codexbar/history/claude.json"
 PRICE_CACHE = f"{HOME}/Library/Caches/CodexBar/model-pricing/models-dev-v1.json"
 # $ per 1M tokens: (input, output, 5-minute cache write, cache read).

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """One tracking pass: read new log lines -> query limits -> recompute -> write the summary.
 
-Run by a LaunchAgent every 5 minutes. A lock prevents parallel runs.
+Run by a LaunchAgent every 2 minutes. A lock prevents parallel runs.
 
   tick.py            regular scheduled pass
   tick.py --force    query the limits of all accounts right now
@@ -21,6 +21,9 @@ import os
 import sys
 import time
 import traceback
+
+REFRESH_LOCK_WAIT = 5
+REFRESH_BUSY = 75
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import calib  # noqa: E402
@@ -115,24 +118,26 @@ def main():
 
 def run_locked(lock, refresh, switch, expected_uuid, codex_only):
     mode = ("switch-codex" if codex_only else "switch") if switch else ("refresh" if refresh else None)
-    # A scheduled pass may hold the lock for half a minute. A refresh asked for by the open menu or by an
-    # account switch waits for it instead of being dropped; a scheduled pass that meets another one just leaves.
-    deadline = time.time() + (45 if switch else (30 if refresh else 0))
+    # An account switch must get its own pass. Opening the menu can use the next published
+    # summary if an existing pass still owns the lock after a short wait.
+    deadline = time.monotonic() + (45 if switch else (REFRESH_LOCK_WAIT if refresh else 0))
     while True:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             break
-        except OSError:
-            if time.time() >= deadline:
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
                 with open(f"{core.DATA}/tick.log", "a") as fh:
                     fh.write(json.dumps({"ts": core.local(int(time.time()), "%Y-%m-%d %H:%M:%S"),
                                          "skipped": "locked", **({"mode": mode} if mode else {})}) + "\n")
                 if switch:
                     sys.exit(3)
+                if refresh:
+                    sys.exit(REFRESH_BUSY)
                 return
             time.sleep(0.2)
     con = core.db()
-    t0 = time.time()
+    t0, start = time.time(), time.perf_counter()
     force = switch or refresh or "--force" in sys.argv
     log = {"ts": core.local(int(t0), "%Y-%m-%d %H:%M:%S")}
     if mode:
@@ -140,8 +145,44 @@ def run_locked(lock, refresh, switch, expected_uuid, codex_only):
     if expected_uuid:
         log["account"] = expected_uuid
 
+    timings = log["stepMs"] = {}
+    imported_through = {}
+
+    def measure(name, fn, *args, **kwargs):
+        started = time.perf_counter()
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            timings[name] = timings.get(name, 0) + round((time.perf_counter() - started) * 1000)
+
+    def import_quota(provider, module, absent):
+        if not module:
+            return absent
+        through = time.time()
+        result = module.import_quota(con)
+        imported_through[provider] = through
+        return result
+
+    def attribute_claude():
+        scanned = log.get("scan")
+        oldest = scanned.get("oldestEntry", t0) if isinstance(scanned, dict) else t0
+        # A newly discovered historical log also needs an account before it enters Overview.
+        return scan.attribute(con, since=max(t0 - timeline.CONTEXT, min(oldest, t0 - 3 * 86400)))
+
+    def write_state(st, updated):
+        through = dict(st.get("quotaImportedThrough") or {})
+        for provider in updated:
+            through.pop(provider, None)
+            if provider in imported_through and not (st.get(provider) or {}).get("error"):
+                through[provider] = imported_through[provider]
+        st["quotaImportedThrough"] = through
+        tmp = f"{core.DATA}/state.json.tmp"
+        with open(tmp, "w") as fh:
+            fh.write(json.dumps(st, ensure_ascii=False, separators=(",", ":")))
+        os.replace(tmp, f"{core.DATA}/state.json")
+
     def publish_state():
-        st = calib.analyse(con)
+        st = measure("calib", calib.analyse, con)
         inputs = {}
         if antigravity:
             # never raises: a failure becomes {"error": ...} inside the block and the Claude part is written as always
@@ -154,11 +195,8 @@ def run_locked(lock, refresh, switch, expected_uuid, codex_only):
         scan_log = log.get("scan")
         complete = (isinstance(scan_log, dict) and isinstance(log.get("attributed"), int)
                     and not scan_log.get("unreadableFiles"))
-        timeline.publish(con, st, st["generatedAt"], inputs, claude_complete=complete)
-        tmp = f"{core.DATA}/state.json.tmp"
-        with open(tmp, "w") as fh:
-            json.dump(st, fh, ensure_ascii=False, indent=1)
-        os.replace(tmp, f"{core.DATA}/state.json")
+        measure("timeline", timeline.publish, con, st, st["generatedAt"], inputs, claude_complete=complete)
+        measure("state", write_state, st, ("codex", "antigravity"))
         return st
 
     def publish_codex_only():
@@ -176,20 +214,17 @@ def run_locked(lock, refresh, switch, expected_uuid, codex_only):
         inputs = {}
         st["codex"], log["codex"] = codex.block(con, now, timeline_inputs=inputs)
         st["spend24h"] = spend24h(st)
-        timeline.publish(con, st, now, inputs, codex_only=True)
+        measure("timeline", timeline.publish, con, st, now, inputs, codex_only=True)
         coverage = st["overviewTimeline"].get("providers", {})
         if any(coverage.get(p, {}).get("builtAt") != now or coverage[p]["partial"] for p in timeline.PROVIDERS):
             st["spend24h"]["partial"] = True
-        tmp = f"{core.DATA}/state.json.tmp"
-        with open(tmp, "w") as fh:
-            json.dump(st, fh, ensure_ascii=False, indent=1)
-        os.replace(tmp, f"{core.DATA}/state.json")
+        measure("state", write_state, st, ("codex",))
         return st
 
     st = None
     if codex_only:
         try:
-            log["codexQuota"] = codex.import_quota(con) if codex else CODEX_ABSENT
+            log["codexQuota"] = measure("codexQuota", import_quota, "codex", codex, CODEX_ABSENT)
         except Exception:
             log["codexQuota"] = "error: " + traceback.format_exc(limit=2).strip().splitlines()[-1]
         try:
@@ -201,7 +236,7 @@ def run_locked(lock, refresh, switch, expected_uuid, codex_only):
         # Fast path on account switch: poll the newly active account FIRST and publish state.json immediately
         # so CodexBar updates in seconds, then run log scanning / report afterward.
         try:
-            log["poll"] = [f"{r['acc']}:{r['status']}" for r in poll.poll(
+            log["poll"] = [f"{r['acc']}:{r['status']}" for r in measure("poll", poll.poll,
                 con, force=True, min_gap=45, force_active=True, active_only=True,
                 expected_active_uuid=expected_uuid)]
         except Exception:
@@ -212,24 +247,24 @@ def run_locked(lock, refresh, switch, expected_uuid, codex_only):
             log["calib"] = "error: " + traceback.format_exc(limit=2).strip().splitlines()[-1]
         steps = (
             ("scan", lambda: scan.scan(con)),
-            ("attributed", lambda: scan.attribute(con, since=t0 - 3 * 86400)),
+            ("attributed", attribute_claude),
             ("history", lambda: history_import.run(con) if history_import else "absent"),
-            ("antigravityQuota", lambda: antigravity.import_quota(con) if antigravity else ANTIGRAVITY_ABSENT),
-            ("codexQuota", lambda: codex.import_quota(con) if codex else CODEX_ABSENT),
+            ("antigravityQuota", lambda: import_quota("antigravity", antigravity, ANTIGRAVITY_ABSENT)),
+            ("codexQuota", lambda: import_quota("codex", codex, CODEX_ABSENT)),
         )
     else:
         steps = (
             ("scan", lambda: scan.scan(con)),
-            ("attributed", lambda: scan.attribute(con, since=t0 - 3 * 86400)),
+            ("attributed", attribute_claude),
             ("history", lambda: history_import.run(con) if history_import else "absent"),
-            ("antigravityQuota", lambda: antigravity.import_quota(con) if antigravity else ANTIGRAVITY_ABSENT),
-            ("codexQuota", lambda: codex.import_quota(con) if codex else CODEX_ABSENT),
             ("poll", lambda: [f"{r['acc']}:{r['status']}" for r in poll.poll(
                 con, force=force, min_gap=45 if refresh else 0, force_active=False)]),
+            ("antigravityQuota", lambda: import_quota("antigravity", antigravity, ANTIGRAVITY_ABSENT)),
+            ("codexQuota", lambda: import_quota("codex", codex, CODEX_ABSENT)),
         )
     for name, fn in steps:
         try:
-            log[name] = fn()
+            log[name] = measure(name, fn)
         except Exception:
             log[name] = "error: " + traceback.format_exc(limit=2).strip().splitlines()[-1]
     if not codex_only:
@@ -240,10 +275,10 @@ def run_locked(lock, refresh, switch, expected_uuid, codex_only):
     if st is not None:
         try:
             import report
-            report.write(st)
+            measure("report", report.write, st)
         except Exception:
             log["report"] = "error: " + traceback.format_exc(limit=2).strip().splitlines()[-1]
-    log["sec"] = round(time.time() - t0, 1)
+    log["sec"] = round(time.perf_counter() - start, 1)
     core.kv_set(con, "last_tick", log)
     con.commit()
     with open(f"{core.DATA}/tick.log", "a") as fh:
