@@ -147,8 +147,11 @@ def _range(caches, accounts, now, duration, step):
     total_usd = [0.0] * len(grid)
     total_others = [0.0] * len(grid)
     total_tokens = 0
-    for cache in caches.values():
+    unattributed = {}
+    for provider, cache in caches.items():
         usd, tokens = _spend_curve(cache["unattributed"], start, grid)
+        if usd[-1] > 0:
+            unattributed[provider] = [round(v, 8) for v in usd]
         total_usd = [a + b for a, b in zip(total_usd, usd)]
         total_tokens += tokens
     result, unrated, unknown = {}, [], []
@@ -185,7 +188,7 @@ def _range(caches, accounts, now, duration, step):
                          "totalOthersUsd": round(total_others[-1], 2),
                          "totalYouQuota": quota[-1][0], "totalOthersQuota": quota[-1][1],
                          "totalUnknownQuota": quota[-1][2]},
-            "accounts": result}
+            "accounts": result, "unattributedUsdByProvider": unattributed}
 
 
 def overview(caches, now):

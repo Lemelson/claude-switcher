@@ -50,6 +50,9 @@ class TimelineCheck(unittest.TestCase):
         self.assertEqual(span["combined"]["unknownAccounts"], ["codex:a"])
         self.assertEqual(span["combined"]["totalYouUsd"], 5.38)
         self.assertEqual(span["combined"]["totalYouTokens"], 100)
+        self.assertEqual(set(span["unattributedUsdByProvider"]), {"codex"})
+        self.assertEqual(span["unattributedUsdByProvider"]["codex"][:5], [0, 0, 0, 0, 1.25])
+        self.assertEqual(span["accounts"]["codex:a"]["usdYou"][4], 4.125)
 
     def test_confirmed_and_scheduled_resets_do_not_drop_the_curve(self):
         start = 1795700000
