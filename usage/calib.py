@@ -567,6 +567,103 @@ def analyse(con, now=None):
     return state
 
 
+MAX_RESET_GRANTS = 200
+MAX_RESET_CREDITS = 50
+RESET_KIND_ORDER = {"full": 0, "weekly": 1, "fable": 2, "session": 3, "other": 4}
+
+
+def _parse_reset_bound(raw):
+    """Parse an optional ISO-8601 bound into Unix seconds: None -> (True, None), bad -> (False, None)."""
+    if raw is None:
+        return True, None
+    if not isinstance(raw, str) or not raw.strip():
+        return False, None
+    try:
+        from datetime import datetime
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            return False, None
+        return True, int(dt.timestamp())
+    except Exception:
+        return False, None
+
+
+def _classify_reset_kind(grant, clears):
+    """Classify a `cedar_ember` grant into 'fable', 'full', 'weekly', 'session', or 'other'."""
+    if grant.get("gives_back_weekly") is True:
+        return "fable"
+    has_5h = "five_hour" in clears
+    has_non_5h = any(c != "five_hour" for c in clears)
+    if has_5h and has_non_5h:
+        return "full"
+    if has_non_5h:
+        return "weekly"
+    if has_5h:
+        return "session"
+    t = grant.get("type")
+    if t in ("full", "weekly", "session"):
+        return t
+    return "other"
+
+
+def parse_reset_credits(block, now, measured_at=None):
+    """Extract display-safe available Claude limit reset credits from `usage.cedar_ember`.
+    Returns {"measuredAt": ts, "credits": [...]} or None when ineligible/absent/empty/malformed.
+    Grant identifiers are never read or emitted."""
+    if not isinstance(block, dict) or block.get("eligible") is not True:
+        return None
+    grants = block.get("grants")
+    if not isinstance(grants, list) or len(grants) > MAX_RESET_GRANTS:
+        return None
+    credits = []
+    for g in grants:
+        if not isinstance(g, dict):
+            continue
+        paused = g.get("paused")
+        resets_left = g.get("resets_left")
+        resets_total = g.get("resets_total")
+        if not isinstance(paused, bool):
+            continue
+        if not isinstance(resets_left, int) or isinstance(resets_left, bool) or resets_left < 0:
+            continue
+        if resets_total is not None and (
+                not isinstance(resets_total, int) or isinstance(resets_total, bool) or resets_total < resets_left):
+            continue
+        ok_s, starts_at = _parse_reset_bound(g.get("starts_at"))
+        ok_e, ends_at = _parse_reset_bound(g.get("ends_at"))
+        if not ok_s or not ok_e:
+            continue
+        if paused or resets_left == 0:
+            continue
+        if starts_at is not None and starts_at > now:
+            continue
+        if ends_at is not None and ends_at <= now:
+            continue
+        if len(credits) + resets_left > MAX_RESET_CREDITS:
+            return None
+        raw_clears = g.get("clears")
+        clears = [c for c in raw_clears if isinstance(c, str)] if isinstance(raw_clears, list) else []
+        kind = _classify_reset_kind(g, clears)
+        entry = {"kind": kind}
+        if ends_at is not None:
+            entry["expiresAt"] = ends_at
+        if clears:
+            entry["clears"] = clears
+        label = g.get("label")
+        if isinstance(label, str) and label.strip():
+            entry["label"] = label.strip()
+        for _ in range(resets_left):
+            credits.append(dict(entry))
+    if not credits:
+        return None
+    credits.sort(key=lambda c: (c.get("expiresAt") is None, c.get("expiresAt") or 0,
+                                RESET_KIND_ORDER.get(c["kind"], 99)))
+    out = {"credits": credits}
+    if measured_at is not None:
+        out["measuredAt"] = measured_at
+    return out
+
+
 def _error():
     """The current exception as one short line, as tick.log writes it."""
     return "error: " + traceback.format_exc(limit=2).strip().splitlines()[-1]
@@ -601,6 +698,9 @@ def account_state(con, a, sp, pairs, kx, bands, now, fam=core.family, drop=RESET
     # whether the account has a 5-hour limit: the server either returns the window or not (Max 20x currently has none)
     info["has5h"] = bool((last_ok.get("usage") or {}).get("five_hour")) if last_ok.get("usage") else None
     info["lastMeasuredAt"] = last_ok.get("ts")
+    reset_credits = parse_reset_credits((last_ok.get("usage") or {}).get("cedar_ember"), now, last_ok.get("ts"))
+    if reset_credits is not None:
+        info["resetCredits"] = reset_credits
     lp = con.execute("SELECT ts,status FROM polls WHERE acc=? ORDER BY ts DESC LIMIT 1", (u,)).fetchone()
     info["lastPoll"] = {"ts": lp[0], "status": lp[1]} if lp else None
 
@@ -845,6 +945,42 @@ def check():
             "cache step failing: cache null, accounts complete")
     finally:
         core.accounts, mod.account_state, core.cache_totals = saved
+
+    # --- Claude reset credits parsing (cedar_ember)
+    from datetime import datetime, timezone
+    def iso(ts):
+        return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+    rc = parse_reset_credits({
+        "eligible": True,
+        "next_grant_id": "secret_next",
+        "grants": [
+            {"id": "secret_1", "resets_left": 1, "resets_total": 1, "paused": False,
+             "gives_back_weekly": False, "clears": ["five_hour", "seven_day", "seven_day_overage_included"],
+             "starts_at": iso(now - D), "ends_at": iso(now + 10 * D), "label": "Full reset"},
+            {"id": "secret_2", "resets_left": 2, "resets_total": 2, "paused": False,
+             "gives_back_weekly": True, "clears": ["seven_day_overage_included"],
+             "starts_at": iso(now - D), "ends_at": iso(now + 90 * D), "label": "Fable reset"},
+            {"id": "secret_3", "resets_left": 1, "resets_total": 1, "paused": False,
+             "gives_back_weekly": False, "clears": ["seven_day", "seven_day_overage_included"],
+             "ends_at": None},
+            {"resets_left": 0, "resets_total": 1, "paused": False, "gives_back_weekly": False, "clears": ["seven_day"]},
+            {"resets_left": 1, "resets_total": 1, "paused": True, "gives_back_weekly": True, "clears": ["seven_day_overage_included"]},
+            {"resets_left": 1, "resets_total": 1, "paused": False, "ends_at": iso(now - 60)},
+            {"resets_left": 1, "resets_total": 1, "paused": False, "starts_at": iso(now + D), "ends_at": iso(now + 5 * D)},
+            {"resets_left": 2, "resets_total": 1, "paused": False},
+            {"resets_left": 1, "paused": False, "ends_at": "not-a-date"},
+            {"resets_left": 1, "paused": False, "ends_at": "2027-01-01T00:00:00"},
+        ],
+    }, now, measured_at=now)
+    say(rc is not None and len(rc["credits"]) == 4
+        and [c["kind"] for c in rc["credits"]] == ["full", "fable", "fable", "weekly"]
+        and rc["credits"][-1].get("expiresAt") is None
+        and "secret" not in json.dumps(rc),
+        f"parse_reset_credits classifies full/fable/weekly, drops inactive/malformed, strips ids ({rc})")
+    say(parse_reset_credits({"eligible": False, "grants": [{"resets_left": 1, "paused": False}]}, now) is None,
+        "ineligible cedar_ember yields None")
+    say(parse_reset_credits({"eligible": True, "grants": [{"resets_left": 51, "paused": False}]}, now) is None,
+        "implausibly large reset credit count yields None")
     print("ALL OK" if ok else "SOME CHECKS FAILED")
     return ok
 

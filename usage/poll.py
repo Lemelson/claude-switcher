@@ -88,6 +88,27 @@ def cookies_path(acc):
     return saved, "profile"
 
 
+CEDAR_EMBER_KEYS = ("eligible", "ineligible_reason", "at_limit", "exhausted", "weekly_resets_at",
+                    "cooldown_until", "paused_held")
+CEDAR_EMBER_GRANT_KEYS = ("type", "label", "clears", "gives_back_weekly", "resets_left", "resets_total",
+                          "starts_at", "ends_at", "paused", "usable_now", "use_requires_limit",
+                          "unavailable_reason")
+
+
+def sanitize_usage(usage):
+    """Defense in depth: strip grant redemption handles from `cedar_ember` before anything hits SQLite."""
+    if not isinstance(usage, dict) or not isinstance(usage.get("cedar_ember"), dict):
+        return usage
+    ce = usage["cedar_ember"]
+    clean = {k: ce[k] for k in CEDAR_EMBER_KEYS if k in ce}
+    if isinstance(ce.get("grants"), list):
+        clean["grants"] = [{k: g[k] for k in CEDAR_EMBER_GRANT_KEYS if k in g}
+                           for g in ce["grants"] if isinstance(g, dict)]
+    out = dict(usage)
+    out["cedar_ember"] = clean
+    return out
+
+
 def window_rows(usage):
     """Server response -> [(window, percentage, reset time)]. Unknown windows are stored under their own name."""
     usage = usage or {}
@@ -272,19 +293,20 @@ def poll(con, force=False, min_gap=0, force_active=False, active_only=False, exp
         status = r.get("status", "helper_failed")
         raw = None
         if r.get("ok"):
-            raw = json.dumps({"usage": r.get("usage"), "plan": r.get("plan"), "org": r.get("org")}, ensure_ascii=False)
-            for win, pct, ra in window_rows(r.get("usage")):
+            usage = sanitize_usage(r.get("usage"))
+            raw = json.dumps({"usage": usage, "plan": r.get("plan"), "org": r.get("org")}, ensure_ascii=False)
+            for win, pct, ra in window_rows(usage):
                 con.execute("INSERT OR REPLACE INTO samples(acc,win,ts,pct,resets_at,source) VALUES(?,?,?,?,?,?)",
                             (acc["uuid"], win, now, pct, ra, "poll"))
             prev = known[acc["uuid"]]
             core.kv_set(con, f"last_ok:{acc['uuid']}", {
-                "ts": now, "usage": r.get("usage"), "org": r.get("org"),
+                "ts": now, "usage": usage, "org": r.get("org"),
                 "plan": r.get("plan") or prev.get("plan"),
                 "planTs": now if r.get("plan") else prev.get("planTs")})
         con.execute("INSERT INTO polls(ts,acc,status,vpn,via,raw) VALUES(?,?,?,?,?,?)",
                     (now, acc["uuid"], status, int(up), via, raw))
         res.append({"acc": acc["short"], "status": status, "via": via,
-                    **({"windows": window_rows(r.get("usage"))} if r.get("ok") else {"detail": r.get("detail", "")})})
+                    **({"windows": window_rows(usage)} if r.get("ok") else {"detail": r.get("detail", "")})})
         con.commit()
     con.commit()
     return res
@@ -415,6 +437,24 @@ def check():
     core.kv_set(con, "polls_compacted_at", 0)
     say(compact(con, now) == {"raw": 0, "thinned": 0}, "a second run changes nothing")
     say(compact(con, now) is None, "at most once a day")
+
+    # --- cedar_ember sanitization: redemption handles never leave poll.py
+    san = sanitize_usage({
+        "seven_day": {"utilization": 50},
+        "cedar_ember": {
+            "eligible": True,
+            "next_grant_id": "grant_secret_next",
+            "grants": [
+                {"id": "grant_secret_1", "resets_left": 1, "resets_total": 1,
+                 "paused": False, "gives_back_weekly": True, "clears": ["seven_day_overage_included"]},
+            ],
+        },
+    })
+    san_json = json.dumps(san)
+    say("grant_secret" not in san_json and "next_grant_id" not in san_json
+        and san["cedar_ember"]["grants"][0]["resets_left"] == 1
+        and san["cedar_ember"]["grants"][0]["gives_back_weekly"] is True,
+        "sanitize_usage strips grant IDs and keeps display-safe cedar_ember fields")
     print("ALL OK" if ok else "SOME CHECKS FAILED")
     return ok
 

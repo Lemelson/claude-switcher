@@ -116,21 +116,59 @@ func readCookies(_ path: String, key: [UInt8]) -> [String: String] {
     return res
 }
 
-func get(_ url: String, sessionKey: String) -> (Int, Any?) {
+func get(_ url: String, sessionKey: String) -> (Int, Any?, Bool) {
     var req = URLRequest(url: URL(string: url)!, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+    req.httpMethod = "GET"
     req.setValue("sessionKey=\(sessionKey)", forHTTPHeaderField: "Cookie")
     req.setValue("application/json", forHTTPHeaderField: "Accept")
     let cfg = URLSessionConfiguration.ephemeral
     cfg.httpShouldSetCookies = false; cfg.httpCookieAcceptPolicy = .never
     let sem = DispatchSemaphore(value: 0)
-    var code = 0; var body: Any?
+    var code = 0; var body: Any?; var isCFChallenge = false
     URLSession(configuration: cfg).dataTask(with: req) { data, resp, _ in
-        code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        if let data { body = try? JSONSerialization.jsonObject(with: data) }
+        if let http = resp as? HTTPURLResponse {
+            code = http.statusCode
+            let cf = http.value(forHTTPHeaderField: "cf-mitigated")?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if cf?.caseInsensitiveCompare("challenge") == .orderedSame { isCFChallenge = true }
+        }
+        if let data {
+            if code == 403, !isCFChallenge,
+               let prefix = String(bytes: data.prefix(64 * 1024), encoding: .utf8),
+               prefix.localizedCaseInsensitiveContains("Just a moment") {
+                isCFChallenge = true
+            }
+            body = try? JSONSerialization.jsonObject(with: data)
+        }
         sem.signal()
     }.resume()
     sem.wait()
-    return (code, body)
+    return (code, body, isCFChallenge)
+}
+
+/// Keeps only display-safe fields of `cedar_ember`, dropping redemption handles (`id`, `next_grant_id`)
+/// before anything leaves the helper or touches disk.
+func sanitizeCedarEmber(_ raw: Any) -> Any {
+    guard let block = raw as? [String: Any] else { return raw }
+    var clean: [String: Any] = [:]
+    for key in ["eligible", "ineligible_reason", "at_limit", "exhausted", "weekly_resets_at",
+                "cooldown_until", "paused_held"] {
+        if let v = block[key] { clean[key] = v }
+    }
+    if let grants = block["grants"] as? [Any] {
+        let allowed = [
+            "type", "label", "clears", "gives_back_weekly", "resets_left", "resets_total",
+            "starts_at", "ends_at", "paused", "usable_now", "use_requires_limit", "unavailable_reason",
+        ]
+        clean["grants"] = grants.compactMap { item -> [String: Any]? in
+            guard let g = item as? [String: Any] else { return nil }
+            var out: [String: Any] = [:]
+            for k in allowed {
+                if let v = g[k] { out[k] = v }
+            }
+            return out
+        }
+    }
+    return clean
 }
 
 let args = CommandLine.arguments
@@ -158,14 +196,22 @@ case "usage":
     guard let org = arg("--org") ?? jar["lastActiveOrg"],
           org.count == 36, org.unicodeScalars.allSatisfy({ uuidChars.contains($0) }) else { fail("no_org") }
     guard vpnState() == want else { fail("vpn_mismatch") }  // the VPN may have dropped while we were reading
-    let (code, body) = get("https://claude.ai/api/organizations/\(org)/usage", sessionKey: sk)
-    guard code == 200, let usage = body as? [String: Any] else {
+    let baseUsageURL = "https://claude.ai/api/organizations/\(org)/usage"
+    var (code, body, isCF) = get("\(baseUsageURL)?cedar_ember=1", sessionKey: sk)
+    if code != 200, code != 401, code != 429, !(code == 403 && isCF) {
+        guard vpnState() == want else { fail("vpn_mismatch") }
+        (code, body, _) = get(baseUsageURL, sessionKey: sk)
+    }
+    guard code == 200, var usage = body as? [String: Any] else {
         fail(code == 401 || code == 403 ? "auth_rejected" : (code == 429 ? "rate_limited" : "http_error"), "HTTP \(code)")
+    }
+    if let cedarEmber = usage["cedar_ember"] {
+        usage["cedar_ember"] = sanitizeCedarEmber(cedarEmber)
     }
     var res: [String: Any] = ["ok": true, "status": "ok", "org": org, "usage": usage,
                               "fetchedAt": Int(Date().timeIntervalSince1970)]
     if args.contains("--plan"), vpnState() == want {
-        let (c2, b2) = get("https://claude.ai/api/organizations/\(org)", sessionKey: sk)
+        let (c2, b2, _) = get("https://claude.ai/api/organizations/\(org)", sessionKey: sk)
         if c2 == 200, let o = b2 as? [String: Any] {
             var plan: [String: Any] = [:]
             for k in ["rate_limit_tier", "capabilities", "billing_type", "raven_type"] where o[k] != nil { plan[k] = o[k] }
