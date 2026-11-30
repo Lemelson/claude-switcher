@@ -211,13 +211,15 @@ def compact(con, now):
     return {"raw": raw, "thinned": thin}
 
 
-def poll(con, force=False, min_gap=0, force_active=False, active_only=False, expected_active_uuid=None):
+def poll(con, force=False, min_gap=0, force_active=False, active_only=False, expected_active_uuid=None,
+         reset_account=None):
     """Polls the accounts. force: do not wait for the schedule; min_gap: but no more often than once per this many seconds
     (refresh on opening the CodexBar menu: without it every menu opening would hit the server).
     force_active: ignore min_gap for the currently active account (used right after an account switch so the newly
     selected account always gets a fresh reading immediately, while still obeying the VPN rule and auth_rejected).
     active_only: in --switch fast path, query only the active account immediately without waiting on background ones.
-    expected_active_uuid: abort cleanly as 'superseded' if the user already switched to another account."""
+    expected_active_uuid: abort cleanly as 'superseded' if the user already switched to another account.
+    reset_account: one explicit post-reset read, even for an inactive manual account, with the normal VPN guard."""
     now = int(time.time())
     if not os.path.exists(HELPER):
         return [{"acc": "-", "status": "no_helper"}]
@@ -225,6 +227,10 @@ def poll(con, force=False, min_gap=0, force_active=False, active_only=False, exp
     active_now = next((a["uuid"] for a in accs if a["active"]), None)
     if expected_active_uuid and active_now != expected_active_uuid:
         return [{"acc": "-", "status": "superseded"}]
+    if reset_account is not None:
+        accs = [a for a in accs if a["uuid"] == reset_account]
+        if len(accs) != 1:
+            return [{"acc": "-", "status": "superseded"}]
     state = vpn_state()
     up = state == "on"
     core.kv_set(con, "vpn_up", {"ts": now, "up": up, "state": state})
@@ -239,7 +245,7 @@ def poll(con, force=False, min_gap=0, force_active=False, active_only=False, exp
         con.rollback()
         res.append({"acc": "compact", "status": f"error {type(e).__name__}: {str(e)[:120]}"})
     for acc in accs:
-        if refresh_mode(acc)[0] == "manual" and not acc["active"]:
+        if reset_account is None and refresh_mode(acc)[0] == "manual" and not acc["active"]:
             # the VPN-only account is never queried in the background: only while the owner works in it
             res.append({"acc": acc["short"], "status": "manual_idle"})
             continue
@@ -394,6 +400,15 @@ def check():
         sup = poll(con, force=True, min_gap=45, force_active=True, active_only=True, expected_active_uuid="u-v")
         say(calls == [] and sup == [{"acc": "-", "status": "superseded"}],
             f"expected_active_uuid mismatch returns superseded: {sup}")
+        # A manual reset can refresh exactly one inactive VPN account, on its own VPN state.
+        vpn[0], calls[:] = "on", []
+        poll(con, force=True, reset_account="u-v")
+        say(calls == [("v", "on")], "post-reset refresh queries only the requested inactive account")
+        vpn[0], calls[:] = "off", []
+        poll(con, force=True, reset_account="u-v")
+        say(calls == [], "post-reset refresh still enforces the VPN rule")
+        other = poll(con, force=True, reset_account="no-such-account")
+        say(other == [{"acc": "-", "status": "superseded"}], "unknown post-reset target does not poll another account")
         # helper timeout/error returns 'unknown' (never 'off')
         mod.helper = lambda *a, timeout=60: {"ok": False, "status": "timeout"}
         say(vpn_state() == "unknown", "vpn_state returns 'unknown' on helper timeout")

@@ -12,6 +12,7 @@
 // the default route goes through utun and xray is running).
 //
 //   claude-limits-helper usage --cookies <Cookies file> --vpn on|off [--org <uuid>]
+//   claude-limits-helper redeem --cookies <Cookies file> --vpn on|off --kind <kind> --confirm-redeem
 //   claude-limits-helper vpn          -> {"vpn":true|false,"state":"on"|"off"|"foreign"|"unknown"}
 //   claude-limits-helper check        -> checks Keychain access (triggers the system prompt)
 
@@ -171,6 +172,35 @@ func sanitizeCedarEmber(_ raw: Any) -> Any {
     return clean
 }
 
+struct ResetCookiePin: Equatable {
+    let fileNumber: UInt64
+    let device: UInt64
+
+    init?(_ path: String) {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              attrs[.type] as? FileAttributeType == .typeRegular,
+              let number = attrs[.systemFileNumber] as? NSNumber,
+              let device = attrs[.systemNumber] as? NSNumber
+        else { return nil }
+        self.fileNumber = number.uint64Value
+        self.device = device.uint64Value
+    }
+}
+
+func resetAccountMatches(_ account: String, cookies: String, pin: ResetCookiePin) -> Bool {
+    let folder = URL(fileURLWithPath: cookies).deletingLastPathComponent()
+    let isLive = folder.lastPathComponent == "Claude"
+    let config = folder.appendingPathComponent(isLive ? "config.json" : "config-auth.json")
+    guard let configPin = ResetCookiePin(config.path),
+          let data = try? Data(contentsOf: config),
+          let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          object["lastKnownAccountUuid"] as? String == account,
+          ResetCookiePin(config.path) == configPin,
+          ResetCookiePin(cookies) == pin
+    else { return false }
+    return true
+}
+
 let args = CommandLine.arguments
 func arg(_ name: String) -> String? {
     guard let i = args.firstIndex(of: name), i + 1 < args.count else { return nil }
@@ -184,6 +214,62 @@ case "vpn":
 case "check":
     _ = safeStorageKey()
     out(["ok": true, "status": "keychain_ok"])
+case "redeem":
+    guard args.dropFirst(2).filter({ $0 == "--confirm-redeem" }).count == 1 else {
+        fail("confirmation_required")
+    }
+    guard let cookies = arg("--cookies"), !cookies.hasPrefix("--"),
+          let want = arg("--vpn"), want == "on" || want == "off",
+          let rawKind = arg("--kind"), let kind = ClaudeResetKind(rawValue: rawKind)
+    else { fail("bad_args") }
+    let account = arg("--account")
+    if args.contains("--account") && account.flatMap(UUID.init(uuidString:)) == nil { fail("bad_args") }
+    var pin: ResetCookiePin?
+    func sessionStillMatches() -> Bool {
+        guard let pin, ResetCookiePin(cookies) == pin else { return false }
+        guard let account else { return true }
+        return resetAccountMatches(account, cookies: cookies, pin: pin)
+    }
+    let config = URLSessionConfiguration.ephemeral
+    config.urlCache = nil
+    config.httpCookieStorage = nil
+    config.httpShouldSetCookies = false
+    config.httpCookieAcceptPolicy = .never
+    config.urlCredentialStorage = nil
+    config.timeoutIntervalForResource = 18
+    let transport = URLSession(configuration: config, delegate: ClaudeResetRedirectGuard(), delegateQueue: nil)
+    let result = await ClaudeResetRedeemer.redeem(
+        kind: kind,
+        wantedVPN: want,
+        expectedAccount: account,
+        vpnState: vpnState,
+        loadSession: {
+            pin = ResetCookiePin(cookies)
+            guard sessionStillMatches() else { return .failure(.accountChanged) }
+            let jar = readCookies(cookies, key: safeStorageKey())
+            guard sessionStillMatches() else { return .failure(.accountChanged) }
+            guard let cookie = jar["sessionKey"], cookie.hasPrefix("sk-ant-") else {
+                return .failure(.noSessionCookie)
+            }
+            guard let org = arg("--org") ?? jar["lastActiveOrg"], UUID(uuidString: org) != nil else {
+                return .failure(.noOrg)
+            }
+            return .success(ClaudeResetSession(cookie: cookie, organization: org))
+        },
+        sessionStillMatches: sessionStillMatches,
+        send: { request in
+            if request.httpMethod == "POST" {
+                FileHandle.standardError.write(Data("POSTING\n".utf8))
+            }
+            let (data, response) = try await transport.data(for: request)
+            guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+            return (http.statusCode, data)
+        })
+    transport.finishTasksAndInvalidate()
+    guard let data = try? JSONEncoder().encode(result) else { fail("http_error") }
+    FileHandle.standardOutput.write(data)
+    FileHandle.standardOutput.write(Data([10]))
+    exit(result.ok ? 0 : 1)
 case "usage":
     guard let cookies = arg("--cookies"), let want = arg("--vpn"), want == "on" || want == "off" else {
         fail("bad_args", "usage --cookies <file> --vpn on|off [--org <uuid>]")
@@ -220,5 +306,5 @@ case "usage":
     }
     out(res)
 default:
-    fail("bad_args", "commands: usage | vpn | check")
+    fail("bad_args", "commands: usage | redeem | vpn | check")
 }

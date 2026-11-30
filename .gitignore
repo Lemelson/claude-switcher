@@ -24,6 +24,7 @@ __pycache__/
 usage/dashboard.html
 usage/history_import.py
 usage/build/
+usage/limits-helper/.build/
 docs/demo-state.json
 # Icon drafts and comparison pages stay local; only the chosen icon is published.
 /icons/*

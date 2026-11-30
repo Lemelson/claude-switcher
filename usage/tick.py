@@ -5,6 +5,7 @@ Run by a LaunchAgent every 2 minutes. A lock prevents parallel runs.
 
   tick.py            regular scheduled pass
   tick.py --force    query the limits of all accounts right now
+  tick.py --force --account <uuid>   refresh one Claude account after a manual reset
   tick.py --refresh  the same, but no more than once per 45 seconds per account: this is how CodexBar
                      refreshes limits when its menu opens. The VPN rule applies as always.
   tick.py --switch   triggered right after Claude Switcher changes accounts: waits for any running pass,
@@ -112,15 +113,16 @@ def main():
     if provider not in (None, "claude", "codex"):
         sys.exit(f"tick.py: unknown --provider {provider!r} (claude or codex)")
     codex_only = switch and provider == "codex"
+    reset_account = expected_uuid if "--force" in sys.argv and not (refresh or switch) else None
     with open(f"{core.DATA}/tick.lock", "w") as lock:
-        run_locked(lock, refresh, switch, expected_uuid, codex_only)
+        run_locked(lock, refresh, switch, expected_uuid, codex_only, reset_account=reset_account)
 
 
-def run_locked(lock, refresh, switch, expected_uuid, codex_only):
+def run_locked(lock, refresh, switch, expected_uuid, codex_only, reset_account=None):
     mode = ("switch-codex" if codex_only else "switch") if switch else ("refresh" if refresh else None)
     # An account switch must get its own pass. Opening the menu can use the next published
     # summary if an existing pass still owns the lock after a short wait.
-    deadline = time.monotonic() + (45 if switch else (REFRESH_LOCK_WAIT if refresh else 0))
+    deadline = time.monotonic() + (45 if switch or reset_account else (REFRESH_LOCK_WAIT if refresh else 0))
     while True:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -132,7 +134,7 @@ def run_locked(lock, refresh, switch, expected_uuid, codex_only):
                                          "skipped": "locked", **({"mode": mode} if mode else {})}) + "\n")
                 if switch:
                     sys.exit(3)
-                if refresh:
+                if refresh or reset_account:
                     sys.exit(REFRESH_BUSY)
                 return
             time.sleep(0.2)
@@ -258,7 +260,8 @@ def run_locked(lock, refresh, switch, expected_uuid, codex_only):
             ("attributed", attribute_claude),
             ("history", lambda: history_import.run(con) if history_import else "absent"),
             ("poll", lambda: [f"{r['acc']}:{r['status']}" for r in poll.poll(
-                con, force=force, min_gap=45 if refresh else 0, force_active=False)]),
+                con, force=force, min_gap=45 if refresh else 0, force_active=False,
+                reset_account=reset_account)]),
             ("antigravityQuota", lambda: import_quota("antigravity", antigravity, ANTIGRAVITY_ABSENT)),
             ("codexQuota", lambda: import_quota("codex", codex, CODEX_ABSENT)),
         )

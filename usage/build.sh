@@ -8,7 +8,7 @@ cd "$(dirname "$0")"
 DEST="$HOME/Library/Application Support/ClaudeSwitcher/usage/bin"
 mkdir -p build "$DEST"
 swiftc -O -swift-version 5 -target arm64-apple-macos14.0 \
-  -o build/claude-limits-helper limits-helper/main.swift -lsqlite3
+  -o build/claude-limits-helper limits-helper/main.swift limits-helper/Redeem.swift -lsqlite3
 
 IDENTITY=$(security find-identity -v -p codesigning | awk -F'"' '/Apple Development/ {print $2; exit}')
 if [[ -n "$IDENTITY" ]]; then
