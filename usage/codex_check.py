@@ -537,6 +537,7 @@ def check():
     ok &= check_round2(say)
     ok &= check_accounts(say)
     ok &= check_account_isolation(say)
+    ok &= check_served_account(say)
     ok &= check_split_and_resets(say)
     say(check_bucket_granularity(), "bucket widths use SQLite's stored fold between the daily refolds")
     import provider_check
@@ -858,6 +859,125 @@ def check_account_isolation(say):
           and "7d" not in bb[ca.email_uuid(mail)]["windows"],
           "W1's snapshot reaches W1 only: not W2, not the e-mail-only login")
         con.close()
+    return ok
+
+
+def check_served_account(say):
+    """A session left open across an account switch (30.11.2026): its calls and plan readings go to the account
+    whose weekly window they report, a plan run of another account is no plan change of the log's account,
+    and a plan start kept from such a run is dropped."""
+    import codex_accounts as ca
+    ok = True
+
+    def t(cond, what):
+        nonlocal ok
+        ok &= bool(cond)
+        say(cond, "served account: " + what)
+
+    W_A, W_B = 1796357239, 1796434392         # weekly window ends: A on Pro 5x (primary), B on Plus (secondary)
+    pro = {"limit_id": "codex", "plan_type": "prolite",
+           "primary": {"used_percent": 85.0, "window_minutes": 10080, "resets_at": W_A}}
+    plus = {"limit_id": "codex", "plan_type": "plus",
+            "primary": {"used_percent": 0.0, "window_minutes": 300, "resets_at": 1796076061},
+            "secondary": {"used_percent": 16.0, "window_minutes": 10080, "resets_at": W_B}}
+    t(codex.weekly_end(pro) == W_A and codex.weekly_end(plus) == W_B
+      and codex.weekly_end({"primary": {"window_minutes": 300, "resets_at": W_A}}) is None,
+      "the weekly window is the 10080-minute one, primary (Pro 5x) or secondary (Plus)")
+
+    def tc(ts, n, rl):
+        u = lambda k: {"input_tokens": 1000 * k, "cached_input_tokens": 0, "cache_write_input_tokens": 0,
+                       "output_tokens": 100 * k, "reasoning_output_tokens": 0, "total_tokens": 1100 * k}
+        return _log_line(timestamp=ts, type="event_msg", payload={
+            "type": "token_count", "info": {"total_token_usage": u(n), "last_token_usage": u(1)}, "rate_limits": rl})
+    sid = "01a22aac-ca0a-7712-b3d4-842f8629ec4c"
+    lines = [_log_line(timestamp="2026-11-30T16:00:00.000Z", type="session_meta",
+                       payload={"id": sid, "creator_account_id": "acct-a"}),
+             _log_line(timestamp="2026-11-30T16:00:00.100Z", type="turn_context", payload={"model": "gpt-6.2-sol"}),
+             tc("2026-11-30T16:58:00.000Z", 1, pro),
+             tc("2026-11-30T17:01:00.000Z", 2, plus),         # switched: the other account serves the session
+             tc("2026-11-30T17:05:00.000Z", 3, plus),
+             tc("2026-11-30T17:13:00.000Z", 4, pro)]          # switched back
+    with tempfile.TemporaryDirectory(prefix="codex-served-") as tmp:
+        path = os.path.join(tmp, f"rollout-2026-11-30T16-00-00-{sid}.jsonl")
+        with open(path, "wb") as fh:
+            fh.write(b"".join(lines))
+        st = read_session(path, new_state())
+    wks = sorted({k.split("|")[5] for k in st["b"]})
+    t(wks == sorted({str((W_A + 30) // 60), str((W_B + 30) // 60)}) and len(st["b"]) == 4,
+      f"each call keeps the weekly window it reported ({wks})")
+    runs = [(r[0], r[3]) for r in st["plans"]]
+    start = lambda w: (w + 30) // 60 * 60 - 7 * 86400          # minute of the window end, back one week
+    t(runs == [("prolite", start(W_A)), ("plus", start(W_B)), ("prolite", start(W_A))],
+      f"plan runs change with the window, the Pro 5x one from primary ({runs})")
+    merged = {}
+    codex._merge_into(merged, st["b"], 0, +1, "tagA")
+    merged["29930000|gpt-6.2-sol|default|0||tagA"] = [1, 0, 1000, 0, 0, 100, 0]     # a log read by reader 2
+    evs = events_from(merged, 1796100000, 0)
+    t(sorted((e["wk"], e["acct"]) for e in evs if e["ts"] < 1796000000) == [(None, "tagA")]
+      and all(e["acct"] == "tagA" and e["wk"] for e in evs if e["ts"] >= 1796000000),
+      "events read both key layouts (reader 2: no window, reader 3: window then tag)")
+
+    # whose window: each account's own readings, given or take a minute; a 0 % reading's end floats
+    A, B = "aaaaaaaa-0000-4000-8000-00000000000a", "bbbbbbbb-0000-4000-8000-00000000000b"
+    with tempfile.TemporaryDirectory(prefix="codex-owner-") as tmp:
+        p = {"auth": os.path.join(tmp, "codex", "auth.json"), "managed": os.path.join(tmp, "managed.json"),
+             "snapshots": os.path.join(tmp, "snapshots.json"), "managedHomes": os.path.join(tmp, "homes"),
+             "history": os.path.join(tmp, "history.json"), "live": os.path.join(tmp, "codex-quota.jsonl"),
+             "names": os.path.join(tmp, "names.json"), "planFile": os.path.join(tmp, "codex-plan.json")}
+        with open(p["managed"], "w") as fh:
+            json.dump({"version": 3, "accounts": [{"id": "M1", "email": "a@example.com", "workspaceAccountID": A},
+                                                  {"id": "M2", "email": "b@example.com", "workspaceAccountID": B}]},
+                      fh)
+        line = lambda acc, pct, ra: json.dumps({"ts": 1796050000, "source": "codexbar-live", "plan": "x",
+                                                "windows": {"7d": {"pct": pct, "resetsAt": ra}},
+                                                "account": ca.KEY_PREFIX + acc}) + "\n"
+        with open(p["live"], "w") as fh:
+            fh.write(line(A, 85.0, W_A) + line(B, 16.0, W_B) + line(B, 0.0, 1796700000) + line(A, 3.0, 1796800000)
+                     + line(B, 4.0, 1796800020))
+        con = sqlite3.connect(":memory:")
+        con.executescript(core.SCHEMA)
+        owner = ca.week_owner(con, p, [])
+        ta, tb = qp.account_hash(A), qp.account_hash(B)
+        t(owner((W_A + 30) // 60) == ta and owner((W_B + 30) // 60 + 1) == tb and owner((W_B + 30) // 60 - 3) is None,
+          "a window end belongs to the account whose readings report it (one minute either side)")
+        t(owner(1796700000 // 60) is None, "a 0 % reading's floating end belongs to nobody")
+        t(owner(1796800000 // 60) is None, "an end two accounts report belongs to nobody")
+        con.close()
+    t(ca.week_owner(None, {"managed": "/nonexistent"}, [])(29938000) is None, "week_owner never raises")
+
+    mk = lambda ts, wk, acct, usd=1.0: {"ts": ts, "wk": wk, "acct": acct, "calls": 1, "usd": usd}
+    owner = {(W_A + 30) // 60: ta, (W_B + 30) // 60: tb}.get
+    evs = [mk(1, (W_A + 30) // 60, ta), mk(2, (W_B + 30) // 60, ta, 2.5), mk(3, None, ta), mk(4, (W_B + 30) // 60, None),
+           mk(5, 12345, ta)]
+    moved = codex.assign_served(evs, owner)
+    t([e["acct"] for e in evs] == [ta, tb, ta, tb, ta] and moved == {"moved": {"calls": 1, "usd": 2.5},
+                                                                    "unlabelled": {"calls": 1, "usd": 1.0}},
+      f"calls go to the account that served them; no window or nobody's window: the log's account ({moved})")
+
+    # A's log: Pro 5x all week, with the other account's Plus readings for 11 minutes in the middle
+    week_a, week_b = W_A - 7 * 86400, W_B - 7 * 86400
+    plans = [(ta, "prolite", 1796094000, [["prolite", 1795850000, 1796058000, week_a],
+                                         ["plus", 1796058060, 1796058760, week_b],
+                                         ["prolite", 1796058775, 1796094000, week_a]])]
+    t(codex.plans_of(plans, {ta})[2] == 1796058775, "without owners the other account's run reads as a plan change")
+    t(codex.plans_of(plans, {ta}, owner) == ("prolite", 1796094000, None),
+      "with owners it is no plan change of the log's account")
+    t(codex.plans_of(plans, {tb}, owner)[:2] == ("plus", 1796058760), "the run counts for the account that served it")
+    t(codex.foreign_from(plans, {ta}, owner) == 1796058060 and codex.foreign_from(plans, {tb}, owner) is None,
+      "foreign_from: the first reading another account served in these logs")
+    con = sqlite3.connect(":memory:")
+    con.executescript(core.SCHEMA)
+    core.kv_set(con, "k", 1796058775)
+    t(codex.keep_plan_since(con, "k", None, 1796058060) is None and core.kv_get(con, "k") is None,
+      "a kept plan start the account's own readings do not give, after another account's readings, is dropped")
+    core.kv_set(con, "k", 1793375297)
+    t(codex.keep_plan_since(con, "k", None, 1796058060) == 1793375297,
+      "a plan start kept from before those readings stays (its logs may have aged out)")
+    t(codex.keep_plan_since(con, "k", 1796000000, 1796058060) == 1796000000, "a later own plan start still wins")
+    core.kv_set(con, "k", 1796058775)
+    t(codex.keep_plan_since(con, "k", 1796000000, 1796058060) == 1796000000 and core.kv_get(con, "k") == 1796000000,
+      "a kept value from another account's readings gives way to the account's own earlier start")
+    con.close()
     return ok
 
 

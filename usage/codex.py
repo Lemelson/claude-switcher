@@ -51,7 +51,8 @@ LIVE = f"{core.DATA}/codex-quota.jsonl"
 SCAN_DB = f"{core.DATA}/codex-scan.db"
 OLD_SCAN_CACHE = f"{core.DATA}/codex-scan.json"   # the first cache (reader 1): taken over once, then removed
 PLAN_FILE = f"{core.DATA}/codex-plan.json"
-CACHE_VERSION = 2              # reader version; logs read by an older reader are read again (see scan)
+CACHE_VERSION = 3              # reader version; logs read by an older reader are read again (see scan)
+                               # 3: each call carries the weekly window of the account that served it
 CACHE_SCHEMA_V = 2             # layout of codex-scan.db (2: merged keys end in the log's account tag)
 SCAN_BUDGET_S = 4.0            # seconds of log reading per pass at most (the first scan takes ~60 s in all)
 RETRY_ERROR_S = 3600           # a log that could not be read is tried again after this
@@ -228,11 +229,13 @@ def new_state():
     # self: creation time (ms) of the session's id; child: the session was forked from another one or
     # spawned by one (forked_from_id / parent_thread_id); turnAt: creation time (ms) of the current turn's
     # id; turnSeen: a turn_context was read; copies / copyTokens: copied calls left out (read_session);
-    # plans: [[plan, first ts, last ts, start of its weekly window or None], ...] in log order
+    # plans: [[plan, first ts, last ts, start of its weekly window or None], ...] in log order, a new run
+    # whenever the plan or the weekly window changes; wk: end of the weekly window (Unix minute) of the
+    # newest rate-limit reading, the account that served the calls after it (see weekly_end)
     return {"offset": 0, "lastTotal": None, "model": None, "tier": None, "effort": None, "acct": None,
             "originator": None, "plan": None, "planTs": 0, "b": {}, "repeats": 0, "bad": 0,
             "self": None, "child": False, "turnAt": None, "turnSeen": False, "copies": 0, "copyTokens": 0,
-            "plans": []}
+            "plans": [], "wk": None}
 
 
 def parse_ts(s):
@@ -252,6 +255,21 @@ def uuid7_ms(s):
     return None
 
 
+WEEK_MIN = 7 * 24 * 60
+
+
+def weekly_end(rl):
+    """End (Unix seconds) of the weekly window of a token_count's rate-limit reading, or None. Plus reports
+    it as `secondary`, Pro 5x as `primary` (its only window): the one that is 10080 minutes long."""
+    for k in ("primary", "secondary"):
+        w = rl.get(k)
+        if isinstance(w, dict) and w.get("window_minutes") == WEEK_MIN:
+            ra = w.get("resets_at")
+            if isinstance(ra, (int, float)) and not isinstance(ra, bool) and 1e9 < ra < 1e10:
+                return int(ra)
+    return None
+
+
 def read_session(path, st):
     """Reads new lines of one session log into the state `st` (see new_state) and returns it.
 
@@ -266,7 +284,14 @@ def read_session(path, st):
     time (in July and August 2026 Codex copied 19 649 calls this way, $1 179 at list prices). A call is a
     copy when its turn was created before the session itself (turn and session ids are UUIDv7, so their
     creation time is in the id), or, in a forked or spawned session, when no turn_context came before it.
-    Its rate-limit reading (plan) is old too and is skipped as well."""
+    Its rate-limit reading (plan) is old too and is skipped as well.
+
+    The account that served a call can differ from the one the log names (creator_account_id): a session
+    left open across an account switch goes on under the new login, and its rate-limit readings are that
+    account's (on 30.11.2026 a session created under one account reported the other one's plan, weekly
+    window and credits for 11 minutes). So each call keeps the end of the weekly window of the newest
+    reading (bucket key field 6, `wk`), and plan runs change with it; codex_accounts.week_owner tells whose
+    window it is."""
     plain = not path.endswith(".zst")
     off = st["offset"] if plain else 0
     fh = open_lines(path, off)
@@ -318,18 +343,18 @@ def read_session(path, st):
             total, last = info.get("total_token_usage"), info.get("last_token_usage")
             rl = pay.get("rate_limits") or {}
             t = parse_ts(rec.get("timestamp"))
+            if rl and not copy:
+                end = weekly_end(rl)
+                st["wk"] = (end + 30) // 60 if end else None
             if rl.get("plan_type") and t and not copy:
                 plan = rl["plan_type"]
                 if t >= st["planTs"]:
                     st["plan"], st["planTs"] = plan, t
                 runs = st["plans"]
-                if runs and runs[-1][0] == plan:
+                week0 = st["wk"] * 60 - WEEK_MIN * 60 if st["wk"] else None
+                if runs and runs[-1][0] == plan and runs[-1][3] == week0:
                     runs[-1][2] = max(runs[-1][2], t)
                 else:
-                    sec = rl.get("secondary") or {}
-                    ra, mins = sec.get("resets_at"), sec.get("window_minutes")
-                    week0 = int(ra - mins * 60) if isinstance(ra, (int, float)) and isinstance(mins, (int, float)) \
-                        else None
                     runs.append([plan, t, t, week0])
                     del runs[:-PLAN_RUNS]
             if not total or not last:
@@ -357,7 +382,8 @@ def read_session(path, st):
                 st["copyTokens"] += inp + out
                 continue
             long = 1 if inp > LONG_CONTEXT else 0
-            key = f"{t // 60}|{st['model'] or 'unknown'}|{st['tier'] or 'default'}|{long}|{st['effort'] or ''}"
+            key = (f"{t // 60}|{st['model'] or 'unknown'}|{st['tier'] or 'default'}|{long}|{st['effort'] or ''}"
+                   f"|{st.get('wk') or ''}")
             v = b.setdefault(key, [0] * N_VALS)
             v[0] += 1
             v[1] += cached == 0
@@ -615,17 +641,59 @@ def scan(home=CODEX_HOME, cache_path=SCAN_DB, now=None, budget=None, old_cache=O
                            "ms": round((time.time() - t0) * 1000)}
 
 
-def plans_of(plans, tags=None):
+def plans_of(plans, tags=None, owner=None):
     """(newest plan type, its time, plan start) from the logs' plan readings [(tag, plan, ts, runs)], of the
-    logs whose account tag is in `tags` only (None: all)."""
+    logs whose account tag is in `tags` only (None: all).
+
+    owner: week_owner(end minute) -> account tag or None (codex_accounts.week_owner). With it, each run
+    belongs to the account whose weekly window it reports, and to the log's account only when that window is
+    nobody's known one: a session left open across an account switch reports the other account's plan, and
+    taking that for a plan change of the log's account cut every earlier reading of the week (30.11.2026)."""
     plan, plan_ts, runs = None, 0, []
     for tag, p, ts, rs in plans:
-        if tags is not None and tag not in tags:
-            continue
-        if p and (ts, p) > (plan_ts, plan or ""):     # same second: the larger name, so the order of logs never matters
-            plan, plan_ts = p, ts
-        runs += rs
+        if owner is None or tags is None or not rs:
+            if tags is not None and tag not in tags:
+                continue
+            seen = [(ts, p)] if p else []
+            runs += rs
+        else:
+            own = [r for r in rs if (run_owner(r, owner) or tag) in tags]
+            seen = [(r[2], r[0]) for r in own]
+            runs += own
+        for t, q in seen:
+            if (t, q) > (plan_ts, plan or ""):     # same second: the larger name, so the order of logs never matters
+                plan, plan_ts = q, t
     return plan, plan_ts or None, plan_since(runs, plan)
+
+
+def foreign_from(plans, tags, owner):
+    """Time of the first plan reading in the logs of `tags` that another known account served (its weekly
+    window is that account's), or None."""
+    if owner is None or tags is None:
+        return None
+    firsts = [r[1] for tag, _p, _ts, rs in plans if tag in tags for r in rs
+              if (o := run_owner(r, owner)) is not None and o not in tags]
+    return min(firsts, default=None)
+
+
+def run_owner(run, owner):
+    """Account tag whose weekly window a plan run [plan, first, last, week start] reports, or None."""
+    return owner((run[3] + WEEK_MIN * 60 + 30) // 60) if run[3] is not None and owner else None
+
+
+def assign_served(events, owner):
+    """Gives each call to the account whose weekly window its rate-limit reading reports (events' `acct`),
+    when that is a known account other than the log's. Returns {"moved": {"calls", "usd"}, "unlabelled":
+    {"calls", "usd"}}: calls taken from the account their log names, and calls of logs that name none."""
+    out = {"moved": [0, 0.0], "unlabelled": [0, 0.0]}
+    for ev in events:
+        o = owner(ev["wk"]) if ev.get("wk") else None
+        if o and o != (ev.get("acct") or ""):
+            c = out["moved" if ev.get("acct") else "unlabelled"]
+            c[0] += ev["calls"]
+            c[1] += ev["usd"] or 0.0
+            ev["acct"] = o
+    return {k: {"calls": n, "usd": round(usd, 2)} for k, (n, usd) in out.items()}
 
 
 def plan_since(runs, plan):
@@ -689,7 +757,8 @@ def events_from(buckets, now, fold):
     for k, v in buckets.items():
         parts = k.split("|")
         minute, model, tier, long, effort = parts[:5]
-        tag = parts[5] if len(parts) > 5 else ""
+        # reader 3: ...|effort|wk|tag; a log read by reader 2 (until it is read again): ...|effort|tag
+        wk, tag = (parts[5], parts[6]) if len(parts) > 6 else ("", parts[5] if len(parts) > 5 else "")
         ts = int(minute) * 60
         if ts < cut:
             continue
@@ -701,7 +770,8 @@ def events_from(buckets, now, fold):
                     "calls": v[0], "cold": v[1], "input": v[2], "cacheRead": v[3], "cacheWrite": v[4],
                     "output": v[5], "thinking": v[6], "usd": usd if usd is not None else 0.0,
                     "priced": usd is not None, "estimated": price_estimated(model, tier, int(long)),
-                    "acct": tag or None, "day": days.get(ts // 3600) or days.setdefault(
+                    "acct": tag or None, "wk": int(wk) if wk else None,
+                    "day": days.get(ts // 3600) or days.setdefault(
                         ts // 3600, time.strftime("%Y-%m-%d", time.localtime(ts)))})
     evs.sort(key=lambda e: e["ts"])
     return evs
@@ -779,15 +849,19 @@ def build(con, now, home=CODEX_HOME, cache_path=SCAN_DB, budget=None, *, timelin
     buckets, stats, scan_info = scan(home, cache_path, now, budget)
     events = events_from(buckets, now, scan_info["fold"])
     models = models_30d(events, now)
+    paths = codex_accounts.paths(home)
+    records = codex_accounts.snapshot_records(paths["snapshots"])
+    # calls and plan readings belong to the account whose weekly window they report (a session left open
+    # across an account switch goes on under the other account), else to the account the log names
+    owner = codex_accounts.week_owner(con, paths, records)
+    moved = assign_served(events, owner)
     # plan and plan start of the current account only: logs of another account (creator_account_id) say
     # nothing about this one's plan; unlabelled logs count while no other account shows up
     cur = core.kv_get(con, P.account_id_key)
     tags = qp.calibration_tags(cur, {t for t, *_ in stats["plans"] if t})
-    plan, _, plan_from = plans_of(stats["plans"], tags) if tags != set() else (None, None, None)
+    plan, _, plan_from = plans_of(stats["plans"], tags, owner) if tags != set() else (None, None, None)
     seen = PLAN_NAMES.get(plan, plan) if plan else None
-    since = plan_since_kept(con, plan_from, cur)
-    paths = codex_accounts.paths(home)
-    records = codex_accounts.snapshot_records(paths["snapshots"])
+    since = plan_since_kept(con, plan_from, cur, foreign_from(stats["plans"], tags, owner))
     for rec in records:
         ident = rec.get("accountIdentity")
         if not isinstance(ident, dict):
@@ -797,7 +871,7 @@ def build(con, now, home=CODEX_HOME, cache_path=SCAN_DB, budget=None, *, timelin
     timeline_accounts = [] if timeline_inputs is not None else None
     try:
         accounts, unattributed = codex_accounts.blocks(
-            con, now, events, stats, paths, records=records, timeline_accounts=timeline_accounts)
+            con, now, events, stats, paths, records=records, timeline_accounts=timeline_accounts, owner=owner)
     except Exception as e:
         accounts, unattributed = [], {"error": qp.error_code("codex-accounts", e)}
         if timeline_accounts is not None:
@@ -841,6 +915,11 @@ def build(con, now, home=CODEX_HOME, cache_path=SCAN_DB, budget=None, *, timelin
         "notCounted": "Codex cloud tasks, code review on GitHub, ChatGPT chat, other computers, "
                       f"calls older than {DAYS} days",
         "copiesDropped": stats["copiesDropped"], "copyTokensDropped": stats["copyTokensDropped"],
+        # calls (last DAYS days) that another account served than the one their log names: a session left
+        # open across an account switch; counted for the account whose weekly window they report
+        "servedByOtherAccount": moved["moved"],
+        # calls of logs that name no account, given to the account whose weekly window they report
+        "unlabelledAssigned": moved["unlabelled"],
         "planSince": since,
         "scanCached": scan_info["cached"], "scanRescannedFiles": scan_info["rescanned"], "scanMs": scan_info["ms"],
         # an unreadable log keeps its last good numbers (or none), so the sums are not complete either
@@ -859,12 +938,15 @@ def build(con, now, home=CODEX_HOME, cache_path=SCAN_DB, budget=None, *, timelin
     return info
 
 
-def plan_since_kept(con, seen, account=None):
+def plan_since_kept(con, seen, account=None, foreign=None):
     """When the current plan began (epoch), as seen in the logs now, else as seen before (kv): the logs of
     the change age out after DAYS days, CodexBar's history does not. A later change seen in the logs wins.
     Kept per account (`account`: P.account_id_key's value, the account the logs call creator_account_id):
     "codex_plan_since@<account>"; the first account seen adopts the value kept before accounts were told
-    apart. Without a known account the plain key is used."""
+    apart. Without a known account the plain key is used.
+    foreign: foreign_from() of the account's logs. A kept value later than that which the account's own
+    readings do not give (`seen` is None or earlier) came from another account's readings (a session left
+    open across a switch, before the reader told them apart): it is replaced by `seen`, or dropped."""
     key = PLAN_SINCE_KEY
     if account:
         key = f"{PLAN_SINCE_KEY}@{account}"
@@ -872,7 +954,17 @@ def plan_since_kept(con, seen, account=None):
             core.kv_set(con, PLAN_SINCE_KEY + "_owner", account)
             if core.kv_get(con, PLAN_SINCE_KEY) is not None:
                 core.kv_set(con, key, core.kv_get(con, PLAN_SINCE_KEY))
+    return keep_plan_since(con, key, seen, foreign)
+
+
+def keep_plan_since(con, key, seen, foreign=None):
+    """kv `key` moved on to `seen` (a later plan start wins), after dropping a kept value that only another
+    account's readings gave (plan_since_kept). Returns the plan start or None."""
     old = core.kv_get(con, key)
+    if (isinstance(old, (int, float)) and foreign is not None and foreign <= old
+            and (seen is None or seen < old)):
+        con.execute("DELETE FROM kv WHERE k=?", (key,))
+        old = None
     if seen and (not isinstance(old, (int, float)) or seen > old):
         core.kv_set(con, key, int(seen))
         return int(seen)

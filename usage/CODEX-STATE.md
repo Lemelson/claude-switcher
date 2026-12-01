@@ -32,6 +32,13 @@ Written 25 November 2026 for the Codex page of the CodexBar panel. Producer: `us
   - `unattributed` (object): spend of calls no listed account owns, section "Accounts list".
   - `planName` of the `prolite` plan reads `"Pro 5x"` (was `"Pro Lite"`); only an account on that plan sees the change.
 
+- 2026-12-01, a call belongs to the account that served it. Keys added, none renamed or removed; values change:
+  - Why: a Codex session left open across an account switch goes on under the new login. On 30.11.2026 sessions created under a Pro 5x account reported a Plus account's plan, weekly window and credit balance for 11 minutes. The collector took those readings for a plan change of the Pro 5x account, cut every earlier reading of its week, and the panel showed 86 % of the week as "Not split yet" although this Mac's spend explained nearly all of it (a steady dollars-per-point ratio from 0 % to 99 %).
+  - Reader 3 (`CACHE_VERSION` 3; every log is read again once): each call keeps the end of the weekly window of its rate-limit reading (the 10080-minute window: `secondary` on Plus, `primary` on Pro 5x), as field 6 of the bucket key (`minute|model|tier|long|effort|wk`, merged keys then add the log's account tag). Plan runs change with the window too, and their window start is read from either slot (it was `secondary` only, so Pro 5x runs had none).
+  - Section "Spend: who owns a call": the weekly window decides first, the log's `creator_account_id` second. Calls of logs that name no account join the account whose window they report, so `unattributed` keeps only the calls no account's readings explain (on 01.12.2026 most of the 180-day `unattributed` spend moved to the account whose CodexBar history covers those weeks; the 30-day figures did not change).
+  - Section "Plan start": plan readings count for the account whose window they report. A kept `planSince` that the account's own readings no longer give, and that is not older than the first reading another account served in its logs, is dropped (once, on the first pass of this version for the Pro 5x account above).
+  - New `coverage.servedByOtherAccount` and `coverage.unlabelledAssigned`: `{"calls", "usd"}` over the last 180 days, calls taken from the account their log names, and calls of logs that name none given to an account.
+
 ## Rules
 
 - `state["codex"]` is one object next to `state["accounts"]` and `state["antigravity"]`. `schema` stays 4.
@@ -119,6 +126,8 @@ The quota does not count the long-context premium. On 25.11.2026 the three clean
 ## Plan start
 
 Readings of an earlier plan measure another limit (on Pro the primary window was the week, with a far larger `usd_per_100`). The plan type comes with every `token_count` (`rate_limits.plan_type`). `planSince` = the first reading of the current plan after the last reading of another plan, moved back to the start of its weekly window when that lies after the other plan's last reading (Unix seconds). It is kept in `kv` (`codex_plan_since`) so the cut stays when the old logs age out; a later change seen in the logs replaces it.
+
+A plan reading counts for the account whose weekly window it reports (`codex_accounts.week_owner`: that window's end in the account's own CodexBar readings, one minute either side, 0 % readings left out because their end floats), and for the log's account only when the window is nobody's known one. Another account's readings in a log (a session left open across a switch) are no plan change of the log's account. A kept value they gave earlier is dropped: one that is not older than the first such reading and that the account's own readings do not give (`codex.keep_plan_since`).
 
 From `planSince` on only: the readings copied into the analysis (forecast bands, `drift`, the rates' and sessions' 35 days, the windows' start points) and `weeks` (a week that began before it is dropped). Spend is not cut. `null` when the logs show no earlier plan.
 
@@ -253,8 +262,8 @@ A weekly-only account: when its snapshot reports a weekly window and no 5-hour o
 
 ### Spend: who owns a call
 
-- A call belongs to the account its session log names (`session_meta.creator_account_id`, compared as `account_hash` of the lowercase id). `accounts[i]` sums only those calls: spend, `daily`, `weeks`, `models`, `cache`, and the calls its rates, sessions and value are measured with.
-- Logs older than 12.10.2026 name no account, and a log may name an account no longer on this Mac. Those calls belong to no entry. They are summed in `unattributed`:
+- A call belongs to the account that served it: the account whose weekly window its rate-limit reading reports (`codex.assign_served`, `codex_accounts.week_owner`). When the window is nobody's known one, or the call carries none (reader 2, a reading without a weekly window), it belongs to the account its session log names (`session_meta.creator_account_id`, compared as `account_hash` of the lowercase id). `accounts[i]` sums only those calls: spend, `daily`, `weeks`, `models`, `cache`, and the calls its rates, sessions and value are measured with. `coverage.servedByOtherAccount` counts the calls taken from the account their log names.
+- Logs older than 12.10.2026 name no account, and a log may name an account no longer on this Mac. Those calls join the account whose window they report (`coverage.unlabelledAssigned`); the rest belong to no entry. They are summed in `unattributed`:
 
 ```jsonc
 "unattributed": {"usdToday", "usd24h", "usd7d", "usd30d", "usd180d", "tokens24h", "tokens30d", "tokens180d",
@@ -262,6 +271,6 @@ A weekly-only account: when its snapshot reports a weekly window and no 5-hour o
 ```
 
 - No call is counted twice: for every span, the sum over `accounts` plus `unattributed` equals the block's own total (`usd7d`, `usd30d`, `usd24h`, ...), which stays all of this Mac's Codex calls. Checked by `codex_check.py` on the real data.
-- Typical: every call from before 12.10.2026 lands in `unattributed`, because those logs name no account.
+- Typical: calls from before 12.10.2026 whose weeks CodexBar's history does not cover land in `unattributed`, because those logs name no account.
 
 `python3 usage/codex_accounts.py` lists the accounts found (display name, e-mail, id, managed id, plan claim) without building anything; `ClaudeSwitcher codex-list` does the same from the switcher.

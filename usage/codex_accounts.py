@@ -12,12 +12,15 @@ ids in account-names.json, then by e-mail. Display name: account-names.json[id],
 
 Per account, the same shape as the `codex` block itself (UsagePanelState.Account plus the provider extras),
 built by quota_provider.build_common from:
-  * the account's own calls: buckets of the session logs whose creator_account_id is this account;
+  * the account's own calls: the calls it served (codex.assign_served): the buckets whose rate-limit reading
+    reports this account's weekly window (week_owner), else those of the session logs whose
+    creator_account_id is this account;
   * the account's own readings, merged in an in-memory database (usage.db is only read): usage.db samples
     of this CodexBar account (current or parked), its series in CodexBar's history/codex.json, its lines in
     codex-quota.jsonl, and the latest reading of codex-account-snapshots.json (Apple reference-date
     timestamps: + APPLE_EPOCH).
-Calls of logs that name no account (before 12.10.2026) belong to no account: `state["codex"]["unattributed"]`.
+Calls of logs that name no account (before 12.10.2026) and report no known weekly window belong to no account:
+`state["codex"]["unattributed"]`.
 Never raises out of blocks(): a failed account becomes {"uuid", "name", "short", "active", "beta", "error"}.
 
   python3 usage/codex_accounts.py     list the accounts found (no tokens, no state.json)
@@ -304,13 +307,11 @@ def parse_live_lines(lines):
     return [(qp.live_account(t), qp.live_plan(t), qp.parse_live(t)) for t in lines]
 
 
-def readings_db(con, key, uuid, history, live, rec):
-    """In-memory database with the collector schema holding this account's readings as samples(acc='codex')
-    and the kv entries build_common reads. usage.db (`con`) is only read."""
+def reading_rows(con, key, history, live, rec):
+    """This CodexBar account's readings [(acc='codex', win, ts, pct, resets_at, source)]: usage.db samples
+    (current or parked), its series in history/codex.json, its live lines, the snapshot's reading."""
     import codex
     P = codex.P
-    mem = sqlite3.connect(":memory:")
-    mem.executescript(core.SCHEMA)
     h = qp.account_hash(key)
     cur = core.kv_get(con, P.account_key)
     stored = P.acc if h and h == cur else f"{P.acc}:{h}"
@@ -324,6 +325,18 @@ def readings_db(con, key, uuid, history, live, rec):
         rows += [(P.acc, win, ts, pct, ra, "live") for win, ts, pct, ra in got]
     # the snapshot is the reading CodexBar fetched last: the same one as its live line when it wrote one
     rows += [(P.acc, win, ts, pct, ra, "live") for win, ts, pct, ra in (snapshot_readings(rec) if rec else [])]
+    return rows
+
+
+def readings_db(con, key, uuid, history, live, rec):
+    """In-memory database with the collector schema holding this account's readings as samples(acc='codex')
+    and the kv entries build_common reads. usage.db (`con`) is only read."""
+    import codex
+    P = codex.P
+    mem = sqlite3.connect(":memory:")
+    mem.executescript(core.SCHEMA)
+    h = qp.account_hash(key)
+    rows = reading_rows(con, key, history, live, rec)
     mem.executemany("INSERT OR IGNORE INTO samples(acc,win,ts,pct,resets_at,source) VALUES(?,?,?,?,?,?)", rows)
     core.kv_set(mem, P.account_key, h)
     core.kv_set(mem, P.account_id_key, qp.account_hash(uuid) if uuid else None)
@@ -334,16 +347,12 @@ def readings_db(con, key, uuid, history, live, rec):
     return mem
 
 
-def plan_since_for(con, tag, seen):
+def plan_since_for(con, tag, seen, foreign=None):
     """Plan start of one account: kv codex_plan_since@<tag> (kept by codex.plan_since_kept for the current
-    account), moved on when the account's own logs show a later change."""
+    account), moved on when the account's own plan readings show a later change; a kept value that only
+    another account's readings gave (`foreign`, see codex.plan_since_kept) is dropped."""
     import codex
-    key = f"{codex.PLAN_SINCE_KEY}@{tag}"
-    old = core.kv_get(con, key)
-    if seen and (not isinstance(old, (int, float)) or seen > old):
-        core.kv_set(con, key, int(seen))
-        return int(seen)
-    return int(old) if isinstance(old, (int, float)) else None
+    return codex.keep_plan_since(con, f"{codex.PLAN_SINCE_KEY}@{tag}", seen, foreign)
 
 
 def plan_for(a, rec, live_plan, log_plan, plan_file, current):
@@ -371,7 +380,8 @@ def plan_for(a, rec, live_plan, log_plan, plan_file, current):
     return name, price if price is not None else qp.plan_price(codex.P, name), source
 
 
-def account_block(con, now, a, events, stats, history, live, records, p, claimed=(), timeline_accounts=None):
+def account_block(con, now, a, events, stats, history, live, records, p, claimed=(), timeline_accounts=None,
+                  owner=None):
     import codex
     uuid, email = a["uuid"], a["email"]
     key = history_key(history, uuid) if uuid else None
@@ -380,8 +390,8 @@ def account_block(con, now, a, events, stats, history, live, records, p, claimed
     evs = [e for e in events if e.get("acct") in tags]
     tag = qp.account_hash(uuid) if uuid else None
     resets = remember_resets(con, tag or qp.account_hash(block_uuid(a)), rec, now)
-    log_plan, log_plan_at, log_since = codex.plans_of(stats["plans"], tags) if tags else (None, None, None)
-    since = plan_since_for(con, tag, log_since) if tag else None
+    log_plan, log_plan_at, log_since = codex.plans_of(stats["plans"], tags, owner) if tags else (None, None, None)
+    since = plan_since_for(con, tag, log_since, codex.foreign_from(stats["plans"], tags, owner)) if tag else None
     h = qp.account_hash(key) if key else None
     current = bool(h and h == core.kv_get(con, codex.P.account_key))
     live_plan = next((plan for acc, plan, _ in reversed(live)
@@ -421,7 +431,8 @@ def account_block(con, now, a, events, stats, history, live, records, p, claimed
         "longContextCalls30d": sum(e["calls"] for e in recent if e["long"]),
         "planSeen": log_plan, "planSeenAt": log_plan_at, "planSince": since,
         "pricesChecked": codex.PRICES_CHECKED, "priceSource": codex.PRICE_SOURCE,
-        "attribution": "calls whose session log names this account (creator_account_id)",
+        "attribution": "calls this account served: the weekly window of each call's rate-limit reading, else "
+                       "the account its session log names (creator_account_id)",
         "notCounted": "calls of logs that name no account (state.codex.unattributed), Codex cloud tasks, "
                       "code review on GitHub, other computers",
     }
@@ -468,32 +479,82 @@ def unattributed(events, known_tags, now):
     return out
 
 
-def blocks(con, now, events, stats, p=None, *, records=None, timeline_accounts=None):
+def load_live(p):
+    """The parsed lines of the app's live readings file (parse_live_lines), [] when there is none."""
+    try:
+        with open(p["live"], "rb") as fh:
+            data = fh.read()
+    except OSError:
+        return []
+    # complete lines only, as import_live: the last one may still be being written
+    return parse_live_lines(ln.decode("utf-8", "replace") for ln in data[:data.rfind(b"\n") + 1].split(b"\n")
+                            if ln.strip())
+
+
+def load_history(p):
+    history = qp.load_json(p["history"])
+    return history if isinstance(history, dict) else {}
+
+
+def week_owner(con, p=None, records=None):
+    """owner(end minute) -> account tag (qp.account_hash of the account id) or None: whose weekly window ends at
+    that Unix minute, from each account's own CodexBar readings (reading_rows), give or take a minute. A window
+    two accounts report, or none, has no owner. Never raises (no owner then): the calls stay with the account
+    their log names.
+
+    Weekly windows tell accounts apart where the logs cannot: on 30.11.2026 a session created under one
+    account went on under the other after a switch, and its readings carried that account's window end (and
+    plan, and credits)."""
+    ends = {}
+    try:
+        p = p or paths()
+        accts = discover(p)
+        history, live = load_history(p), load_live(p)
+        if records is None:
+            records = snapshot_records(p["snapshots"])
+        claimed = {a["uuid"] for a in accts if a["uuid"]}
+        for a in accts:
+            if not a["uuid"]:
+                continue
+            tag = qp.account_hash(a["uuid"])
+            rec = snapshot_for(records, a["uuid"], a["email"], claimed, a.get("emailShared", False))
+            for r in reading_rows(con, history_key(history, a["uuid"]), history, live, rec):
+                # at 0 % no window has begun and the reported end floats (reading time + 7 days)
+                if r[1] == "7d" and r[4] and r[3] > 0:
+                    m = (int(r[4]) + 30) // 60
+                    ends[m] = tag if ends.get(m, tag) == tag else False
+    except Exception:
+        ends = {}
+
+    def owner(minute):
+        if not minute:
+            return None
+        found = {ends.get(minute + d) for d in (0, -1, 1)} - {None}
+        return found.pop() if len(found) == 1 and False not in found else None
+    return owner
+
+
+def blocks(con, now, events, stats, p=None, *, records=None, timeline_accounts=None, owner=None):
     """(accounts list, unattributed). Never raises: a failed account becomes an error entry, a failure to
-    list the accounts gives ([], unattributed of every call)."""
+    list the accounts gives ([], unattributed of every call). owner: week_owner's function (the plan runs of
+    a log count for the account whose weekly window they report); `events` already carry the account that
+    served them (codex.assign_served)."""
     import codex
     p = p or paths()
     try:
         accts = discover(p)
     except Exception as e:
         return [], {**unattributed(events, set(), now), "error": qp.error_code("codex-accounts", e)}
-    history = qp.load_json(p["history"])
-    history = history if isinstance(history, dict) else {}
-    try:
-        with open(p["live"], "rb") as fh:
-            data = fh.read()
-        # complete lines only, as import_live: the last one may still be being written
-        live = parse_live_lines(ln.decode("utf-8", "replace") for ln in data[:data.rfind(b"\n") + 1].split(b"\n")
-                                if ln.strip())
-    except OSError:
-        live = []
+    history = load_history(p)
+    live = load_live(p)
     if records is None:
         records = snapshot_records(p["snapshots"])
     claimed = {a["uuid"] for a in accts if a["uuid"]}
     out = []
     for a in accts:
         try:
-            out.append(account_block(con, now, a, events, stats, history, live, records, p, claimed, timeline_accounts))
+            out.append(account_block(con, now, a, events, stats, history, live, records, p, claimed,
+                                     timeline_accounts, owner))
         except Exception as e:
             out.append({"uuid": block_uuid(a), "name": a["email"] or a["uuid"] or "", "short": a["short"] or "",
                         "active": bool(a["active"]), "beta": True, "error": qp.error_code("codex", e)})
