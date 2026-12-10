@@ -8,14 +8,15 @@ measured.
 
 Two refresh modes (state.json `accounts[].refresh`):
   background  accounts that do not need the VPN. Every scheduled pass checks them:
-              the active one is queried every 5 minutes, the others every 15, whichever account is
-              active in Claude. They cannot be queried while the VPN is up (status vpn_mismatch): the
-              query would reach claude.ai from the VPN's address. The first pass after the VPN goes
-              down queries them again.
+              the active one is queried every 5 minutes, the others every 30 minutes, plus on demand
+              when the CodexBar menu opens (with 45s min_gap protection). They cannot be queried
+              while the VPN is up (status vpn_mismatch): the query would reach claude.ai from the
+              VPN's address. The first pass after the VPN goes down queries them again.
   manual      the VPN-only account. Queried only while it is the active account in Claude and the VPN
-              is up, that is, only while the owner is working in it (then every 5 minutes, and on every
-              menu opening). Otherwise it is not queried at all, not even on demand, and keeps its last
-              reading. The owner decided this: no background query may reach that account.
+              is up, that is, only while the owner is working in it (then every 5 minutes in the
+              background, and on menu opening). Otherwise it is not queried at all, not even on
+              demand, and keeps its last reading. The owner decided this: no background query may
+              reach that account.
 After the server refuses (429) the pause grows up to an hour. The login is never refreshed or changed:
 if the server rejected the saved login, the account is marked and not queried again until the profile is
 re-saved. Nothing here switches the account or starts or stops the VPN.
@@ -35,7 +36,7 @@ import core  # noqa: E402
 
 HELPER = f"{core.DATA}/bin/claude-limits-helper"
 ACTIVE_EVERY = 5 * 60
-OTHER_EVERY = 15 * 60
+OTHER_EVERY = 30 * 60
 RAW_KEEP_DAYS = 14
 # claude.ai response field -> window name in the database
 WINDOWS = {

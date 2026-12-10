@@ -47,7 +47,9 @@ func run(_ path: String, _ args: [String]) -> (Int32, String) {
 /// Limits are requested only in the first two states; a foreign VPN or an unreadable route is never
 /// treated as "no VPN", otherwise an account would be queried from an address it must not be seen on.
 func vpnState() -> String {
-    let (code, route) = run("/sbin/route", ["-n", "get", "default"])
+    // Query a public Anthropic IP rather than "default": sing-box auto_route uses split routes (0/1, 128/1 -> utun)
+    // without overwriting the system "default" route on en0.
+    let (code, route) = run("/sbin/route", ["-n", "get", "160.79.104.10"])
     var iface = ""
     for l in route.split(separator: "\n") where l.contains("interface:") {
         iface = l.split(separator: ":").last.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""

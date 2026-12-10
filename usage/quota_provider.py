@@ -501,14 +501,86 @@ class ModelSpend:
         return {k: self._at(mt, mc, t1) - self._at(mt, mc, t0) for k, (mt, mc) in self.m.items()}
 
 
+def saturated_spans(mem, acc, win, t0, resets=()):
+    """Intervals (start, end) where `win` is at SATURATED (>= 99.5 %). While a companion window is
+    saturated (e.g. 5h at 100 % on a ChatGPT account with Credits), Codex bills overage/credits instead of
+    moving the other window, so calls in those intervals must not enter the other window's rate or split."""
+    span = calib.SPAN[win]
+    tol = WEEK_RESET_TOL if win == "7d" else split_attrib.SESSION_RESET_TOL
+    pts = split_attrib.samples_from(mem, acc, win, 2**63 - 1, max(0, t0 - span))
+    resets = sorted(resets)
+    out = []
+    start = last_sat = sat_ra = None
+
+    def close(limit):
+        end = max(last_sat, sat_ra) if sat_ra is not None and start <= sat_ra <= limit else min(limit, start + span)
+        for rc in resets:
+            if last_sat < rc < end:
+                end = rc
+                break
+        out.append((start, end))
+
+    for ts, pct, ra in pts:
+        if pct >= SATURATED:
+            if start is None:
+                start, sat_ra = ts, ra
+            elif (sat_ra is not None and ra is not None and abs(ra - sat_ra) > tol) or ts > start + span + tol:
+                close(ts)
+                start, sat_ra = ts, ra
+            elif ra is not None and sat_ra is None:
+                sat_ra = ra
+            last_sat = ts
+        elif start is not None:
+            close(ts)
+            start = last_sat = sat_ra = None
+    if start is not None:
+        end = max(last_sat, sat_ra) if sat_ra is not None and sat_ra >= start else start + span
+        for rc in resets:
+            if last_sat < rc < end:
+                end = rc
+                break
+        out.append((start, end))
+    return out
+
+
+def _overlaps_sat(t0, t1, spans):
+    """True when [t0, t1] touches a companion-saturated span [a, b): includes t1 == a because saturation
+    already began at or before the reading at `a`."""
+    for a, b in spans:
+        if a > t1:
+            break
+        if (a <= t1 and t0 < b) if b > a else (t0 <= a <= t1):
+            return True
+    return False
+
+
+def _exclude_spans(events, spans):
+    """Calls outside the companion-saturated spans [a, b)."""
+    if not spans:
+        return events
+    starts = [a for a, _ in spans]
+    out = []
+    for ev in events:
+        ts = ev["ts"]
+        i = bisect.bisect_right(starts, ts) - 1
+        if i >= 0 and ts < spans[i][1]:
+            continue
+        out.append(ev)
+    return out
+
+
 def stretches(p, mem, ms, win, t0, resets=()):
     """Disjoint stretches of one window type: walk the readings of each window (the exact 0 % at its
     start included) and close a stretch at the first reading with STRETCH_USD of spend since its start.
     Each is {"t0", "t1", "dp" (points the limit moved), "usd" (this Mac's dollars), "byModel"}.
     Disjoint on purpose: overlapping pairs of readings would count one stretch of use many times over.
     A window's walk ends at its first reading at the top (SATURATED): there the limit stops moving while
-    the spend may go on, so a stretch ending there (or later) would read too few points per dollar."""
+    the spend may go on, so a stretch ending there (or later) would read too few points per dollar.
+    Stretches touching a saturated companion window (e.g. 5h at 100 % while Codex bills Credits instead
+    of moving 7d) are skipped the same way."""
     out = []
+    other = "5h" if win == "7d" else "7d"
+    sat_other = saturated_spans(mem, p.acc, other, t0, resets)
     points = split_attrib.samples_from(mem, p.acc, win, 2**63 - 1, t0)
     tolerance = WEEK_RESET_TOL if win == "7d" else split_attrib.SESSION_RESET_TOL
     groups = split_attrib.segments(points, calib.SPAN[win], tolerance, DROP_PTS, resets)
@@ -519,6 +591,9 @@ def stretches(p, mem, ms, win, t0, resets=()):
         for j in range(1, len(seg)):
             if seg[j][1] >= SATURATED:
                 break
+            if sat_other and _overlaps_sat(seg[i][0], seg[j][0], sat_other):
+                i = j
+                continue
             usd = ms.between(seg[i][0], seg[j][0])
             if usd >= p.stretch_usd[win]:
                 out.append({"t0": seg[i][0], "t1": seg[j][0], "dp": seg[j][1] - seg[i][1], "usd": usd,
@@ -702,11 +777,11 @@ def observed_weeks(p, mem, sp, now, cur7=None, fam=model_key_identity, count=8, 
     return out
 
 
-def drift(p, mem, sp, ms, ms_api, clusters, t0):
+def drift(p, mem, sp, ms, ms_api, clusters, t0, resets=()):
     """`drift`: the weekly rate measured separately in each weekly window the readings show, with the same
     estimator as rates.7d (disjoint stretches in quota dollars, estimate()) and turned into API dollars at
     that week's own mix. Before, it came from calib's envelope over overlapping pairs in API dollars."""
-    st = stretches(p, mem, ms, "7d", t0)
+    st = stretches(p, mem, ms, "7d", t0, resets)
     out = []
     for b, end, e, _ in clusters:
         r = estimate(p, [s for s in st if b - WEEK_RESET_TOL <= s["t0"] and s["t1"] <= end + WEEK_RESET_TOL])
@@ -916,15 +991,24 @@ def build_common(p, con, now, events, models, plan_seen=None, since=None, *,
     ms = ModelSpend(cal, min(t0, t_dr) - 86400, qkey)
     ms_api = ModelSpend(cal, min(t0, t_dr) - 86400) if qkey != "usd" else ms
     current_resets = sorted(ts for ts in resets if ts <= now and ts >= (since or 0))
+    sat = {win: saturated_spans(mem, p.acc, win, min(t0, t_dr), current_resets) for win in ("5h", "7d")}
     st = {win: stretches(p, mem, ms, win, t0, current_resets) for win in ("7d", "5h")}
     info["rates"] = {win: r for win in ("7d", "5h") if (r := estimate(p, st[win], win))}
     quota_rates = {win: r["pct_per_usd"] for win, r in info["rates"].items()}
     splits = {}
+    ms_win = {}
+    ms_api_win = {}
+    base_calls = cal if attribution_calls is None else attribution_calls
     for win in ("5h", "7d"):
+        other_sat = sat["5h" if win == "7d" else "7d"]
+        win_calls = _exclude_spans(base_calls, other_sat)
+        win_cal = _exclude_spans(cal, other_sat) if other_sat else cal
+        ms_win[win] = ModelSpend(win_cal, min(t0, t_dr) - 86400, qkey) if other_sat else ms
+        ms_api_win[win] = (ModelSpend(win_cal, min(t0, t_dr) - 86400) if qkey != "usd" else ms_win[win]) if other_sat else ms_api
         r = info["rates"].get(win) or {}
         samples = split_attrib.samples_from(mem, p.acc, win, now)
         splits[win] = split_attrib.attribute(
-            samples, cal if attribution_calls is None else attribution_calls, win,
+            samples, win_calls, win,
             1.0 if p.acc == "codex" else JITTER, rate=quota_rates.get(win), pairs=r.get("pairsUsed", 0),
             resets=current_resets, spend_key=qkey, bucket_sec=60 if p.acc == "codex" else 0,
             complete=complete, ambiguous=ambiguous, encrypted_mtimes=encrypted_mtimes, since=since or 0)
@@ -952,9 +1036,9 @@ def build_common(p, con, now, events, models, plan_seen=None, since=None, *,
             break
         w = info["windows"].get(win) or {}
         t_mix = w["start"] if w.get("start") and not w.get("rolled") else now - calib.SPAN[win]
-        q, a = ms.between(t_mix, now), ms_api.between(t_mix, now)
+        q, a = ms_win[win].between(t_mix, now), ms_api_win[win].between(t_mix, now)
         if q < 0.5:                         # too little use in the window: the last 7 days' mix
-            q, a = ms.between(now - 7 * 86400, now), ms_api.between(now - 7 * 86400, now)
+            q, a = ms_win[win].between(now - 7 * 86400, now), ms_api_win[win].between(now - 7 * 86400, now)
         mix = a / q if q > 0 and a > 0 else 1.0
         r["quotaUsdPer100"] = round(r["usd_per_100"], 2)
         r["apiMix"] = round(mix, 3)
@@ -964,7 +1048,7 @@ def build_common(p, con, now, events, models, plan_seen=None, since=None, *,
     for win, w in info["windows"].items():
         r = info["rates"].get(win)
         if r and w.get("start") and not w.get("rolled"):
-            w["sinceMeasure"] = round(max(0.0, quota_rates[win] * ms.between(w["measuredAt"], now)), 1)
+            w["sinceMeasure"] = round(max(0.0, quota_rates[win] * ms_win[win].between(w["measuredAt"], now)), 1)
         else:
             w.pop("sinceMeasure", None)
         refresh_forecast(p, win, w, splits[win].segment, now, bands)
@@ -977,7 +1061,8 @@ def build_common(p, con, now, events, models, plan_seen=None, since=None, *,
     clusters = week_clusters(p, mem)
     info["weeks"] = observed_weeks(p, mem, sp, now, info["windows"].get("7d"), fam, clusters=clusters, since=since,
                                    resets=current_resets)
-    info["drift"] = drift(p, mem, sp, ms, ms_api, [c for c in clusters if c[0] >= t_dr - 120], t_dr)
+    info["drift"] = drift(p, mem, sp, ms_win["7d"], ms_api_win["7d"],
+                          [c for c in clusters if c[0] >= t_dr - 120], t_dr, current_resets)
     mem.close()
 
     for k in DROP:

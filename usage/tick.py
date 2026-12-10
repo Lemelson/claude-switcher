@@ -110,16 +110,21 @@ def main():
     switch = "--switch" in sys.argv
     expected_uuid = _arg_value("--account")
     provider = _arg_value("--provider")
-    if provider not in (None, "claude", "codex"):
-        sys.exit(f"tick.py: unknown --provider {provider!r} (claude or codex)")
-    codex_only = switch and provider == "codex"
+    if provider not in (None, "claude", "codex", "antigravity"):
+        sys.exit(f"tick.py: unknown --provider {provider!r} (claude, codex or antigravity)")
+    only_provider = provider if (switch and provider in ("codex", "antigravity")) else None
     reset_account = expected_uuid if "--force" in sys.argv and not (refresh or switch) else None
     with open(f"{core.DATA}/tick.lock", "w") as lock:
-        run_locked(lock, refresh, switch, expected_uuid, codex_only, reset_account=reset_account)
+        run_locked(lock, refresh, switch, expected_uuid, only_provider, reset_account=reset_account)
 
 
-def run_locked(lock, refresh, switch, expected_uuid, codex_only, reset_account=None):
-    mode = ("switch-codex" if codex_only else "switch") if switch else ("refresh" if refresh else None)
+def run_locked(lock, refresh, switch, expected_uuid, only_provider, reset_account=None):
+    # Preserve backward compatibility if a caller passes bool codex_only
+    if only_provider is True:
+        only_provider = "codex"
+    elif only_provider is False:
+        only_provider = None
+    mode = (f"switch-{only_provider}" if only_provider else "switch") if switch else ("refresh" if refresh else None)
     # An account switch must get its own pass. Opening the menu can use the next published
     # summary if an existing pass still owns the lock after a short wait.
     deadline = time.monotonic() + (45 if switch or reset_account else (REFRESH_LOCK_WAIT if refresh else 0))
@@ -201,36 +206,47 @@ def run_locked(lock, refresh, switch, expected_uuid, codex_only, reset_account=N
         measure("state", write_state, st, ("codex", "antigravity"))
         return st
 
-    def publish_codex_only():
-        """Refresh Codex and the two combined views using the last Claude and Antigravity inputs."""
+    def publish_provider_only(target_provider):
+        """Refresh one provider (codex or antigravity) and the two combined views without touching Claude."""
+        mod = codex if target_provider == "codex" else antigravity
         old = None
         try:
             with open(f"{core.DATA}/state.json") as fh:
                 old = json.load(fh)
         except (OSError, ValueError):
             pass
-        if not isinstance(old, dict) or not codex:
+        if not isinstance(old, dict) or not mod:
             return publish_state()
         st = old
         now = int(time.time())
         inputs = {}
-        st["codex"], log["codex"] = codex.block(con, now, timeline_inputs=inputs)
+        st[target_provider], log[target_provider] = mod.block(con, now, timeline_inputs=inputs)
         st["spend24h"] = spend24h(st)
-        measure("timeline", timeline.publish, con, st, now, inputs, codex_only=True)
+        measure("timeline", timeline.publish, con, st, now, inputs, only_provider=target_provider)
         coverage = st["overviewTimeline"].get("providers", {})
         if any(coverage.get(p, {}).get("builtAt") != now or coverage[p]["partial"] for p in timeline.PROVIDERS):
             st["spend24h"]["partial"] = True
-        measure("state", write_state, st, ("codex",))
+        measure("state", write_state, st, (target_provider,))
         return st
 
     st = None
-    if codex_only:
+    if only_provider == "codex":
         try:
             log["codexQuota"] = measure("codexQuota", import_quota, "codex", codex, CODEX_ABSENT)
         except Exception:
             log["codexQuota"] = "error: " + traceback.format_exc(limit=2).strip().splitlines()[-1]
         try:
-            st = publish_codex_only()
+            st = publish_provider_only("codex")
+        except Exception:
+            log["calib"] = "error: " + traceback.format_exc(limit=2).strip().splitlines()[-1]
+        steps = ()
+    elif only_provider == "antigravity":
+        try:
+            log["antigravityQuota"] = measure("antigravityQuota", import_quota, "antigravity", antigravity, ANTIGRAVITY_ABSENT)
+        except Exception:
+            log["antigravityQuota"] = "error: " + traceback.format_exc(limit=2).strip().splitlines()[-1]
+        try:
+            st = publish_provider_only("antigravity")
         except Exception:
             log["calib"] = "error: " + traceback.format_exc(limit=2).strip().splitlines()[-1]
         steps = ()
@@ -270,7 +286,7 @@ def run_locked(lock, refresh, switch, expected_uuid, codex_only, reset_account=N
             log[name] = measure(name, fn)
         except Exception:
             log[name] = "error: " + traceback.format_exc(limit=2).strip().splitlines()[-1]
-    if not codex_only:
+    if not only_provider:
         try:
             st = publish_state()
         except Exception:

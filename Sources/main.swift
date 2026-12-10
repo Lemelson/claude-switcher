@@ -32,6 +32,7 @@ private let _envSanitized: Void = {
 
 let claudeBundleID = "com.anthropic.claudefordesktop"
 let t3BundleID = "com.t3tools.t3code"
+let antigravityBundleID = "com.google.antigravity"
 let fm = FileManager.default
 let home = fm.homeDirectoryForCurrentUser
 
@@ -224,9 +225,18 @@ struct Account: Codable, Equatable {
     var useHapp: Bool? = nil
 }
 
+struct AntigravityAccount: Codable, Equatable {
+    var id: String
+    var name: String
+    var email: String
+    var planName: String? = nil
+    var savedAt: Date? = nil
+}
+
 struct Store: Codable {
     var accounts: [Account] = []
     var activeId: String?
+    var antigravityAccounts: [AntigravityAccount] = []
     var askOnClaudeLaunch: Bool = true
     var askBeforeRestartingBusyT3: Bool = true
     var didInitialBackup: Bool = false
@@ -238,6 +248,7 @@ struct Store: Codable {
         let c = try d.container(keyedBy: CodingKeys.self)
         accounts = try c.decodeIfPresent([Account].self, forKey: .accounts) ?? []
         activeId = try c.decodeIfPresent(String.self, forKey: .activeId)
+        antigravityAccounts = try c.decodeIfPresent([AntigravityAccount].self, forKey: .antigravityAccounts) ?? []
         askOnClaudeLaunch = try c.decodeIfPresent(Bool.self, forKey: .askOnClaudeLaunch) ?? true
         askBeforeRestartingBusyT3 = try c.decodeIfPresent(Bool.self, forKey: .askBeforeRestartingBusyT3) ?? true
         didInitialBackup = try c.decodeIfPresent(Bool.self, forKey: .didInitialBackup) ?? false
@@ -350,7 +361,9 @@ final class Profiles {
 
     var active: Account? { store.accounts.first { $0.id == store.activeId } }
 
-    func account(withUuid uuid: String) -> Account? { store.accounts.first { $0.accountUuid == uuid } }
+    func account(withUuid uuid: String) -> Account? {
+        store.accounts.first { $0.accountUuid?.caseInsensitiveCompare(uuid) == .orderedSame }
+    }
 
     // --- config.json
 
@@ -379,6 +392,15 @@ final class Profiles {
 
     /// Copies the current login from the Claude folder into the account profile.
     func snapshot(into a: inout Account) throws {
+        guard let liveUuid = currentUuid(), !liveUuid.isEmpty else {
+            throw SwitchError.message(L("Refusing to save “\(a.name)”: no active login in Claude config.json.",
+                                        "Отказ сохранения «\(a.name)»: в config.json Claude нет активного входа."))
+        }
+        if let expected = a.accountUuid, expected.caseInsensitiveCompare(liveUuid) != .orderedSame {
+            Log.write("ERROR snapshot refused for “\(a.name)”: live Desktop uuid (\(liveUuid)) != expected (\(expected))")
+            throw SwitchError.message(L("Refusing to overwrite “\(a.name)” with a different Desktop account (\(liveUuid)).",
+                                        "Отказ перезаписать «\(a.name)» другим аккаунтом Desktop (\(liveUuid))."))
+        }
         try fm.createDirectory(at: profilesDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let tmp = profilesDir.appendingPathComponent(".tmp-\(a.id)-\(UUID().uuidString)")
         try fm.createDirectory(at: tmp, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -402,7 +424,7 @@ final class Profiles {
         // Swap in one step: a crash between "remove" and "move" would leave the account without saved files.
         if fm.fileExists(atPath: dest.path) { _ = try fm.replaceItemAt(dest, withItemAt: tmp) }
         else { try fm.moveItem(at: tmp, to: dest) }
-        a.accountUuid = readConfig()["lastKnownAccountUuid"] as? String ?? a.accountUuid
+        a.accountUuid = liveUuid
         a.savedAt = Date()
         a.needsRelogin = nil
         Log.write("snapshot “\(a.name)” (Claude \(Claude.running == nil ? "closed" : "open")): \(Log.describe(dest, configName: "config-auth.json"))")
@@ -411,10 +433,25 @@ final class Profiles {
     /// Puts the login from a profile into the Claude folder (or clears the login if the profile is nil).
     func restore(_ a: Account?) throws {
         let src = a.map(profileDir)
-        if let src, !fm.fileExists(atPath: src.path) {
-            Log.write("restore “\(a!.name)”: no profile folder \(src.path)")
-            throw SwitchError.message(L("No saved files for “\(a!.name)”. Sign in to this account and save it again.",
-                                        "Нет сохранённых файлов для «\(a!.name)». Войдите в этот аккаунт и сохраните его заново."))
+        var savedAuthCfg: [String: Any]? = nil
+        if let a, let src {
+            guard fm.fileExists(atPath: src.path) else {
+                Log.write("restore “\(a.name)”: no profile folder \(src.path)")
+                throw SwitchError.message(L("No saved files for “\(a.name)”. Sign in to this account and save it again.",
+                                            "Нет сохранённых файлов для «\(a.name)». Войдите в этот аккаунт и сохраните его заново."))
+            }
+            let cfgFile = src.appendingPathComponent("config-auth.json")
+            if let data = try? Data(contentsOf: cfgFile),
+               let saved = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                savedAuthCfg = saved
+                if let expected = a.accountUuid, !expected.isEmpty,
+                   let savedUuid = saved["lastKnownAccountUuid"] as? String, !savedUuid.isEmpty,
+                   savedUuid.caseInsensitiveCompare(expected) != .orderedSame {
+                    Log.write("ERROR restore REFUSED poisoned Desktop profile for “\(a.name)”: config-auth.json uuid (\(savedUuid)) != expected (\(expected))")
+                    throw SwitchError.message(L("Refusing to restore “\(a.name)”: saved Desktop profile belongs to a different account (\(savedUuid)).",
+                                                "Отказ восстановить «\(a.name)»: сохранённый Desktop-профиль принадлежит другому аккаунту (\(savedUuid))."))
+                }
+            }
         }
         Log.write("restore \(a.map { "“\($0.name)”: " + Log.describe(profileDir($0), configName: "config-auth.json") } ?? "empty login (sign-in screen)")")
         for item in authItems {
@@ -424,12 +461,16 @@ final class Profiles {
         }
         var cfg = readConfig()
         for k in cfg.keys where isAuthConfigKey(k) { cfg.removeValue(forKey: k) }
-        if let s = src?.appendingPathComponent("config-auth.json"),
-           let data = try? Data(contentsOf: s),
-           let saved = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            for (k, v) in saved { cfg[k] = v }
+        if let savedAuthCfg {
+            for (k, v) in savedAuthCfg { cfg[k] = v }
         }
         try writeConfig(cfg)
+        if let a, let expected = a.accountUuid, !expected.isEmpty,
+           let landed = currentUuid(), landed.caseInsensitiveCompare(expected) != .orderedSame {
+            Log.write("ERROR restore post-write Desktop uuid mismatch for “\(a.name)”: got \(landed), expected \(expected)")
+            throw SwitchError.message(L("Desktop config.json did not match “\(a.name)” after restore.",
+                                        "После восстановления в config.json Claude оказался другой аккаунт вместо «\(a.name)»."))
+        }
         // usage/core.py (switch_timeline) parses this line: do not reword "restore done" or the uuid= part.
         // Builds before November 2026 wrote it in Russian ("restore готово"); core.py accepts both forms.
         Log.write("restore done, in the Claude folder: \(Log.describe(claudeDir, configName: "config.json"))")
@@ -494,15 +535,20 @@ final class Profiles {
         save()
     }
 
-    /// Saves the currently signed-in Claude CLI login into whichever profile matches its accountUuid.
+    /// Saves the currently signed-in Claude CLI login into whichever profile matches its accountUuid,
+    /// ONLY if live `~/.claude.json` and Keychain `claudeAiOauth` belong to the same account & organization.
     @discardableResult
     func syncLiveCliToMatchingProfile() -> Account? {
         guard let uuid = ClaudeCLI.currentUuid(), let a = account(withUuid: uuid) else { return nil }
         return ClaudeCLI.snapshotLive(into: a, profileDir: profileDir(a)) ? a : nil
     }
 
+    func cliLoginStatus(_ a: Account) -> ClaudeCLI.SavedLoginStatus {
+        ClaudeCLI.savedLoginStatus(account: a, profileDir: profileDir(a))
+    }
+
     func hasCliLogin(_ a: Account) -> Bool {
-        ClaudeCLI.hasSavedLogin(accountId: a.id, profileDir: profileDir(a))
+        cliLoginStatus(a).isValid
     }
 }
 
@@ -518,6 +564,68 @@ enum ClaudeCLI {
     static let liveKeychainService = "Claude Code-credentials"
     static let keychainAccount = NSUserName()
     static func profileKeychainService(_ id: String) -> String { "ClaudeSwitcher-cli-\(id)" }
+
+    /// Selftest hook (used only when `fakeClaude == true`) to intercept Terminal launch without opening Terminal.app.
+    nonisolated(unsafe) static var testTerminalLauncher: ((Account, String, Bool) -> Bool)?
+
+    enum ValidationResult: Equatable {
+        case valid(accountUuid: String, organizationUuid: String?, email: String?)
+        case invalid(reason: String)
+
+        var isValid: Bool {
+            if case .valid = self { return true }
+            return false
+        }
+
+        var reason: String? {
+            if case .invalid(let r) = self { return r }
+            return nil
+        }
+    }
+
+    enum SavedLoginStatus: Equatable {
+        case valid(accountUuid: String, organizationUuid: String?, email: String?)
+        case missing
+        case poisoned(reason: String)
+
+        var isValid: Bool {
+            if case .valid = self { return true }
+            return false
+        }
+    }
+
+    enum RestoreResult: Equatable {
+        case restored
+        case clearedMissing
+        case clearedPoisoned(reason: String)
+
+        var isRestored: Bool {
+            if case .restored = self { return true }
+            return false
+        }
+    }
+
+    enum SaveLiveResult: Equatable {
+        case saved(accountId: String, accountName: String, accountUuid: String, organizationUuid: String?, email: String?)
+        case failed(reason: String, accountMismatch: Bool)
+    }
+
+    private static let warnLock = NSLock()
+    private static var lastWarnByKey: [String: String] = [:]
+
+    private static func logWarnOnce(key: String, reason: String, message: String) {
+        warnLock.lock()
+        let shouldLog = lastWarnByKey[key] != reason
+        if shouldLog { lastWarnByKey[key] = reason }
+        warnLock.unlock()
+        if shouldLog { Log.write(message) }
+    }
+
+    private static func clearWarnKey(_ key: String) {
+        warnLock.lock()
+        lastWarnByKey.removeValue(forKey: key)
+        warnLock.unlock()
+    }
 
     static var binaryPath: String? {
         let candidates = [
@@ -626,11 +734,17 @@ enum ClaudeCLI {
     }
 
     static func currentUuid() -> String? {
-        currentAccount()?["accountUuid"] as? String
+        (currentAccount()?["accountUuid"] as? String).flatMap {
+            let t = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            return t.isEmpty ? nil : t
+        }
     }
 
     static func currentEmail() -> String? {
-        currentAccount()?["emailAddress"] as? String
+        (currentAccount()?["emailAddress"] as? String).flatMap {
+            let t = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            return t.isEmpty ? nil : t
+        }
     }
 
     // --- Keychain JSON helpers (preserving mcpOAuth and other non-account keys)
@@ -644,6 +758,20 @@ enum ClaudeCLI {
 
     static func readLiveOAuth() -> [String: Any]? {
         readLiveCredentialsDict()["claudeAiOauth"] as? [String: Any]
+    }
+
+    static func liveOAuthAccountUuid() -> String? {
+        (readLiveOAuth()?["accountUuid"] as? String).flatMap {
+            let t = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            return t.isEmpty ? nil : t
+        }
+    }
+
+    static func liveOAuthOrgUuid() -> String? {
+        (readLiveOAuth()?["organizationUuid"] as? String).flatMap {
+            let t = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            return t.isEmpty ? nil : t
+        }
     }
 
     static func writeLiveOAuth(_ oauth: [String: Any]?) throws {
@@ -662,25 +790,183 @@ enum ClaudeCLI {
         try writeJson(obj)
     }
 
+    /// Writes live `~/.claude.json` (`oauthAccount`) and Keychain (`claudeAiOauth`) as a coordinated pair.
+    /// Rolls back `~/.claude.json` if writing Keychain fails so the two stores never drift apart.
+    private static func writeLivePair(account acct: [String: Any], oauth: [String: Any]) throws {
+        let prevAcct = currentAccount()
+        try writeLiveAccount(acct)
+        do {
+            try writeLiveOAuth(oauth)
+        } catch {
+            do {
+                try writeLiveAccount(prevAcct)
+            } catch let rollbackErr {
+                Log.write("ERROR cli writeLivePair rollback failed: \(rollbackErr.localizedDescription)")
+            }
+            throw error
+        }
+    }
+
+    /// Safely clears live CLI auth, removing Keychain OAuth FIRST (while preserving `mcpOAuth` and
+    /// unrelated `~/.claude.json` keys) so a disk failure can never leave a stale OAuth token active.
+    static func clearLiveAuth() throws {
+        try writeLiveOAuth(nil)
+        try writeLiveAccount(nil)
+    }
+
+    // --- Validation (accountUuid + organizationUuid integrity across ~/.claude.json, Keychain and Account)
+
+    private static func trimmedNonEmpty(_ v: Any?) -> String? {
+        guard let s = v as? String else { return nil }
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? nil : t
+    }
+
+    /// Validates that a `claudeAiOauth` Keychain dictionary matches an `oauthAccount` metadata dictionary
+    /// (and optional expected `accountUuid` / `emailAddress`). Never includes secret tokens in error strings.
+    static func validate(
+        oauth: [String: Any],
+        account acct: [String: Any],
+        expectedAccountUuid: String? = nil,
+        expectedEmail: String? = nil
+    ) -> ValidationResult {
+        guard let token = oauth["accessToken"] as? String, !token.isEmpty else {
+            return .invalid(reason: "missing accessToken in claudeAiOauth")
+        }
+        guard let acctUuid = trimmedNonEmpty(acct["accountUuid"]) else {
+            return .invalid(reason: "missing accountUuid in oauthAccount")
+        }
+        let acctOrg = trimmedNonEmpty(acct["organizationUuid"])
+        let acctEmail = trimmedNonEmpty(acct["emailAddress"])
+
+        if let expected = trimmedNonEmpty(expectedAccountUuid),
+           acctUuid.caseInsensitiveCompare(expected) != .orderedSame {
+            return .invalid(reason: "oauthAccount.accountUuid (\(acctUuid)) != expected (\(expected))")
+        }
+
+        // In Claude Code 2.1.x claudeAiOauth embeds accountUuid and organizationUuid.
+        // Whenever present, both MUST be valid non-empty strings matching oauthAccount (and expectedAccountUuid).
+        if oauth["accountUuid"] != nil {
+            guard let oauthUuid = trimmedNonEmpty(oauth["accountUuid"]) else {
+                return .invalid(reason: "malformed accountUuid in claudeAiOauth")
+            }
+            if oauthUuid.caseInsensitiveCompare(acctUuid) != .orderedSame {
+                return .invalid(reason: "claudeAiOauth.accountUuid (\(oauthUuid)) != oauthAccount.accountUuid (\(acctUuid))")
+            }
+        }
+        if oauth["organizationUuid"] != nil {
+            guard let oauthOrg = trimmedNonEmpty(oauth["organizationUuid"]) else {
+                return .invalid(reason: "malformed organizationUuid in claudeAiOauth")
+            }
+            guard let acctOrg else {
+                return .invalid(reason: "claudeAiOauth has organizationUuid (\(oauthOrg)) but oauthAccount has none")
+            }
+            if oauthOrg.caseInsensitiveCompare(acctOrg) != .orderedSame {
+                return .invalid(reason: "claudeAiOauth.organizationUuid (\(oauthOrg)) != oauthAccount.organizationUuid (\(acctOrg))")
+            }
+        }
+        if let expEmail = trimmedNonEmpty(expectedEmail) {
+            guard let acctEmail, acctEmail.caseInsensitiveCompare(expEmail) == .orderedSame else {
+                return .invalid(reason: "oauthAccount.emailAddress (\(acctEmail ?? "none")) != expected (\(expEmail))")
+            }
+        }
+        return .valid(accountUuid: acctUuid, organizationUuid: acctOrg, email: acctEmail)
+    }
+
+    /// Validates the live CLI login state across `~/.claude.json` and Keychain `Claude Code-credentials`.
+    /// Returns `nil` when completely signed out (neither `oauthAccount` nor `claudeAiOauth` is present).
+    static func liveValidation() -> ValidationResult? {
+        let acct = currentAccount()
+        let oauth = readLiveOAuth()
+        if acct == nil && oauth == nil { return nil }
+        guard let acct else {
+            let oauthUuid = liveOAuthAccountUuid() ?? "unknown"
+            return .invalid(reason: "live Keychain has claudeAiOauth (accountUuid=\(oauthUuid)) without ~/.claude.json oauthAccount")
+        }
+        guard let oauth else {
+            let acctUuid = trimmedNonEmpty(acct["accountUuid"]) ?? "unknown"
+            return .invalid(reason: "live ~/.claude.json has oauthAccount (\(acctUuid)) without Keychain claudeAiOauth")
+        }
+        return validate(oauth: oauth, account: acct)
+    }
+
+    /// Returns the live CLI `accountUuid` ONLY when both `~/.claude.json` and Keychain `claudeAiOauth` exist
+    /// and pass `validate(...)`. Returns `nil` when signed out or desynchronized/poisoned.
+    static func verifiedCurrentUuid() -> String? {
+        if case .valid(let uuid, _, _) = liveValidation() { return uuid }
+        return nil
+    }
+
     // --- Snapshot and restore
 
-    static func hasSavedLogin(accountId: String, profileDir: URL) -> Bool {
+    static func savedLoginStatus(accountId: String, profileDir: URL, expectedAccountUuid: String? = nil) -> SavedLoginStatus {
         let acctFile = profileDir.appendingPathComponent("cli-account.json")
-        guard fm.fileExists(atPath: acctFile.path),
-              let raw = readKeychain(service: profileKeychainService(accountId)),
-              let data = raw.data(using: .utf8),
-              let oauth = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let token = oauth["accessToken"] as? String, !token.isEmpty else { return false }
-        return true
+        let hasAcctFile = fm.fileExists(atPath: acctFile.path)
+        let rawOauth = readKeychain(service: profileKeychainService(accountId))
+
+        if rawOauth == nil {
+            // No Keychain token saved (even if cli-account.json remains as metadata/email hint): treat as missing.
+            clearWarnKey("saved:\(accountId)")
+            return .missing
+        }
+        guard hasAcctFile else {
+            let reason = "saved Keychain token exists without cli-account.json"
+            logWarnOnce(key: "saved:\(accountId)", reason: reason,
+                        message: "WARN cli saved login poisoned (id=\(accountId)): \(reason)")
+            return .poisoned(reason: reason)
+        }
+        guard let acctData = try? Data(contentsOf: acctFile),
+              let acct = try? JSONSerialization.jsonObject(with: acctData) as? [String: Any] else {
+            let reason = "unreadable cli-account.json"
+            logWarnOnce(key: "saved:\(accountId)", reason: reason,
+                        message: "WARN cli saved login poisoned (id=\(accountId)): \(reason)")
+            return .poisoned(reason: reason)
+        }
+        guard let rawOauth,
+              let oauthData = rawOauth.data(using: .utf8),
+              let oauth = try? JSONSerialization.jsonObject(with: oauthData) as? [String: Any] else {
+            let reason = "unreadable Keychain claudeAiOauth JSON"
+            logWarnOnce(key: "saved:\(accountId)", reason: reason,
+                        message: "WARN cli saved login poisoned (id=\(accountId)): \(reason)")
+            return .poisoned(reason: reason)
+        }
+        switch validate(oauth: oauth, account: acct, expectedAccountUuid: expectedAccountUuid) {
+        case .valid(let uuid, let org, let email):
+            clearWarnKey("saved:\(accountId)")
+            return .valid(accountUuid: uuid, organizationUuid: org, email: email)
+        case .invalid(let reason):
+            logWarnOnce(key: "saved:\(accountId)", reason: reason,
+                        message: "WARN cli saved login poisoned (id=\(accountId)): \(reason)")
+            return .poisoned(reason: reason)
+        }
+    }
+
+    static func savedLoginStatus(account a: Account, profileDir: URL) -> SavedLoginStatus {
+        savedLoginStatus(accountId: a.id, profileDir: profileDir, expectedAccountUuid: a.accountUuid)
+    }
+
+    static func hasSavedLogin(accountId: String, profileDir: URL, expectedAccountUuid: String? = nil) -> Bool {
+        savedLoginStatus(accountId: accountId, profileDir: profileDir, expectedAccountUuid: expectedAccountUuid).isValid
+    }
+
+    static func hasSavedLogin(account a: Account, profileDir: URL) -> Bool {
+        savedLoginStatus(account: a, profileDir: profileDir).isValid
     }
 
     @discardableResult
     static func snapshotLive(into a: Account, profileDir: URL) -> Bool {
         guard let acct = currentAccount(),
-              let uuid = acct["accountUuid"] as? String, !uuid.isEmpty else { return false }
-        if let expected = a.accountUuid, expected != uuid { return false }
-        guard let oauth = readLiveOAuth(),
-              let token = oauth["accessToken"] as? String, !token.isEmpty else { return false }
+              let oauth = readLiveOAuth() else { return false }
+
+        let validation = validate(oauth: oauth, account: acct, expectedAccountUuid: a.accountUuid)
+        guard case .valid(let uuid, let org, let email) = validation else {
+            let reason = validation.reason ?? "validation failed"
+            logWarnOnce(key: "snapshot:\(a.id)", reason: reason,
+                        message: "WARN cli snapshot refused for “\(a.name)”: \(reason)")
+            return false
+        }
+        clearWarnKey("snapshot:\(a.id)")
+
         do {
             try fm.createDirectory(at: profileDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             let acctData = try JSONSerialization.data(withJSONObject: acct, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
@@ -693,15 +979,28 @@ enum ClaudeCLI {
             // Skip redundant disk/Keychain writes and log spam when nothing changed (e.g. menu open).
             if existingAcct == acctData && existingOauth == oauthStr { return true }
 
+            var acctWritten = false
             if existingAcct != acctData {
                 try acctData.write(to: acctFile, options: .atomic)
                 try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: acctFile.path)
+                acctWritten = true
             }
             if existingOauth != oauthStr {
-                try writeKeychain(service: profileKeychainService(a.id), value: oauthStr)
+                do {
+                    try writeKeychain(service: profileKeychainService(a.id), value: oauthStr)
+                } catch {
+                    if acctWritten {
+                        if let existingAcct {
+                            try? existingAcct.write(to: acctFile, options: .atomic)
+                        } else {
+                            try? fm.removeItem(at: acctFile)
+                        }
+                    }
+                    throw error
+                }
             }
-            let email = acct["emailAddress"] as? String ?? "-"
-            Log.write("cli snapshot “\(a.name)” uuid=\(uuid) email=\(email)")
+            clearWarnKey("saved:\(a.id)")
+            Log.write("cli snapshot “\(a.name)” uuid=\(uuid) org=\(org ?? "-") email=\(email ?? "-")")
             return true
         } catch {
             Log.write("ERROR cli snapshot “\(a.name)”: \(error.localizedDescription)")
@@ -709,80 +1008,215 @@ enum ClaudeCLI {
         }
     }
 
-    /// Restores the saved CLI login for the account, or clears the active CLI login if nil or unsaved.
-    /// Returns true if a saved CLI login was put in place, false if CLI was cleared.
+    /// Strict save used by `ClaudeSwitcher cli-save [--account-id <id>] [--clear-on-mismatch]`.
+    /// Validates live `~/.claude.json` + Keychain `claudeAiOauth` and optionally enforces an exact target profile.
+    static func saveLive(
+        expectedTarget: Account?,
+        expectedEmail: String? = nil,
+        clearLiveOnMismatch: Bool = false,
+        in profiles: Profiles
+    ) -> SaveLiveResult {
+        guard let acct = currentAccount(), let oauth = readLiveOAuth() else {
+            let reason = liveValidation()?.reason ?? "no live Claude CLI login found (missing oauthAccount or Keychain claudeAiOauth)"
+            Log.write("ERROR cli-save refused: \(reason)")
+            return .failed(reason: reason, accountMismatch: false)
+        }
+
+        let target: Account
+        let enforcedEmail: String?
+        if let expectedTarget {
+            target = expectedTarget
+            if let exp = trimmedNonEmpty(expectedEmail) {
+                enforcedEmail = exp
+            } else if trimmedNonEmpty(expectedTarget.accountUuid) == nil {
+                enforcedEmail = emailHint(for: expectedTarget, profileDir: profiles.profileDir(expectedTarget))
+            } else {
+                enforcedEmail = nil
+            }
+        } else {
+            guard let liveUuid = trimmedNonEmpty(acct["accountUuid"]),
+                  let matched = profiles.account(withUuid: liveUuid) else {
+                let liveUuid = trimmedNonEmpty(acct["accountUuid"]) ?? "none"
+                let liveEmail = trimmedNonEmpty(acct["emailAddress"]) ?? "-"
+                let reason = "no saved Claude Switcher profile matches live CLI account (uuid=\(liveUuid), email=\(liveEmail))"
+                Log.write("ERROR cli-save refused: \(reason)")
+                return .failed(reason: reason, accountMismatch: true)
+            }
+            target = matched
+            enforcedEmail = trimmedNonEmpty(expectedEmail)
+        }
+
+        let validation = validate(
+            oauth: oauth,
+            account: acct,
+            expectedAccountUuid: target.accountUuid,
+            expectedEmail: enforcedEmail
+        )
+        guard case .valid(let uuid, let org, let email) = validation else {
+            let reason = validation.reason ?? "validation failed"
+            let liveEmail = trimmedNonEmpty(acct["emailAddress"]) ?? "-"
+            let liveUuid = trimmedNonEmpty(acct["accountUuid"]) ?? "-"
+            let isMismatch = expectedTarget != nil && (
+                (trimmedNonEmpty(target.accountUuid).map { $0.caseInsensitiveCompare(liveUuid) != .orderedSame } ?? false)
+                || (enforcedEmail.map { $0.caseInsensitiveCompare(liveEmail) != .orderedSame } ?? false)
+            )
+            Log.write("ERROR cli-save refused for “\(target.name)”: \(reason) (live email=\(liveEmail), uuid=\(liveUuid))")
+            if clearLiveOnMismatch {
+                do {
+                    try clearLiveAuth()
+                    Log.write("cli-save: cleared mismatched/invalid live CLI auth for safety")
+                } catch {
+                    Log.write("ERROR cli-save: failed to clear mismatched live CLI auth: \(error.localizedDescription)")
+                }
+            }
+            return .failed(reason: reason, accountMismatch: isMismatch)
+        }
+
+        guard snapshotLive(into: target, profileDir: profiles.profileDir(target)) else {
+            return .failed(reason: "failed to write CLI profile for “\(target.name)” (check switcher.log)", accountMismatch: false)
+        }
+        return .saved(accountId: target.id, accountName: target.name, accountUuid: uuid, organizationUuid: org, email: email)
+    }
+
+    /// Restores the saved CLI login for the account ONLY after strict accountUuid + organizationUuid validation.
+    /// If nil, unsaved, or poisoned, safely clears live CLI OAuth (preserving `mcpOAuth`) without writing any token.
     @discardableResult
-    static func restore(account a: Account?, profileDir: URL?) throws -> Bool {
+    static func restoreDetailed(account a: Account?, profileDir: URL?) throws -> RestoreResult {
         if let a, let profileDir {
-            let acctFile = profileDir.appendingPathComponent("cli-account.json")
-            if let acctData = try? Data(contentsOf: acctFile),
-               let acct = try? JSONSerialization.jsonObject(with: acctData) as? [String: Any],
-               let raw = readKeychain(service: profileKeychainService(a.id)),
-               let oauthData = raw.data(using: .utf8),
-               let oauth = try? JSONSerialization.jsonObject(with: oauthData) as? [String: Any],
-               let token = oauth["accessToken"] as? String, !token.isEmpty {
-                try writeLiveOAuth(oauth)
-                try writeLiveAccount(acct)
-                let uuid = acct["accountUuid"] as? String ?? a.accountUuid ?? "-"
-                let email = acct["emailAddress"] as? String ?? "-"
-                // usage/core.py (cli_switch_timeline) parses "cli restore done:" and "uuid=".
-                Log.write("cli restore done: uuid=\(uuid) email=\(email) account=“\(a.name)”")
-                return true
+            let status = savedLoginStatus(account: a, profileDir: profileDir)
+            switch status {
+            case .valid(let uuid, let org, let email):
+                let acctFile = profileDir.appendingPathComponent("cli-account.json")
+                if let acctData = try? Data(contentsOf: acctFile),
+                   let acct = try? JSONSerialization.jsonObject(with: acctData) as? [String: Any],
+                   let raw = readKeychain(service: profileKeychainService(a.id)),
+                   let oauthData = raw.data(using: .utf8),
+                   let oauth = try? JSONSerialization.jsonObject(with: oauthData) as? [String: Any] {
+                    try writeLivePair(account: acct, oauth: oauth)
+                    // Post-write read-back verification: ensure live Keychain + ~/.claude.json landed on this exact account/org.
+                    guard case .valid(let liveUuid, let liveOrg, _) = liveValidation(),
+                          liveUuid.caseInsensitiveCompare(uuid) == .orderedSame,
+                          (org == nil || liveOrg?.caseInsensitiveCompare(org!) == .orderedSame) else {
+                        let reason = liveValidation()?.reason ?? "post-write read-back mismatch"
+                        try? clearLiveAuth()
+                        Log.write("ERROR cli restore post-write verification failed for “\(a.name)”: \(reason); cleared live CLI auth")
+                        throw SwitchError.message(L("CLI credentials did not land cleanly for “\(a.name)” (\(reason)).",
+                                                    "Токен CLI не прошёл проверку после записи для «\(a.name)» (\(reason))."))
+                    }
+                    // usage/core.py (cli_switch_timeline) parses "cli restore done:" and "uuid=".
+                    Log.write("cli restore done: uuid=\(uuid) org=\(org ?? "-") email=\(email ?? "-") account=“\(a.name)”")
+                    return .restored
+                }
+                try clearLiveAuth()
+                Log.write("ERROR cli restore REFUSED poisoned profile for “\(a.name)”: vanished during read; cleared live CLI auth")
+                return .clearedPoisoned(reason: "saved profile could not be read consistently")
+            case .poisoned(let reason):
+                try clearLiveAuth()
+                Log.write("ERROR cli restore REFUSED poisoned profile for “\(a.name)”: \(reason); cleared live CLI auth")
+                return .clearedPoisoned(reason: reason)
+            case .missing:
+                break
             }
         }
-        try writeLiveOAuth(nil)
-        try writeLiveAccount(nil)
+        try clearLiveAuth()
         Log.write("cli restore cleared (\(a.map { "no saved CLI login for “\($0.name)”" } ?? "empty login"))")
-        return false
+        return .clearedMissing
+    }
+
+    /// Backwards-compatible wrapper returning true iff a validated saved CLI login was restored.
+    @discardableResult
+    static func restore(account a: Account?, profileDir: URL?) throws -> Bool {
+        try restoreDetailed(account: a, profileDir: profileDir).isRestored
     }
 
     static func removeSavedLogin(accountId: String) {
         deleteKeychain(service: profileKeychainService(accountId))
+        clearWarnKey("saved:\(accountId)")
+        clearWarnKey("snapshot:\(accountId)")
     }
 
-    static func emailHint(for a: Account) -> String? {
+    static func emailHint(for a: Account, profileDir: URL? = nil) -> String? {
+        if let profileDir {
+            let acctFile = profileDir.appendingPathComponent("cli-account.json")
+            if let data = try? Data(contentsOf: acctFile),
+               let acct = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let email = trimmedNonEmpty(acct["emailAddress"]) {
+                if let expected = trimmedNonEmpty(a.accountUuid),
+                   let acctUuid = trimmedNonEmpty(acct["accountUuid"]),
+                   acctUuid.caseInsensitiveCompare(expected) == .orderedSame {
+                    return email
+                }
+                if trimmedNonEmpty(a.accountUuid) == nil { return email }
+            }
+        }
         guard let first = a.name.split(whereSeparator: { $0.isWhitespace }).first, first.contains("@") else { return nil }
         return String(first)
     }
 
-    /// Opens Terminal.app with an interactive `claude auth login` command that saves the token via `ClaudeSwitcher cli-save`
-    /// and optionally relaunches T3 Code once sign-in finishes. Never blocks the menu bar UI.
-    @discardableResult
-    static func launchTerminalLogin(for target: Account, relaunchT3: Bool) -> Bool {
-        guard let bin = binaryPath else {
-            Log.write("ERROR cli login: claude binary not found")
-            return false
-        }
-        let switcherBin = Bundle.main.executablePath ?? CommandLine.arguments[0]
-        let email = emailHint(for: target)
+    static func buildTerminalLoginScript(
+        for target: Account,
+        profileDir: URL? = nil,
+        claudeBin: String,
+        switcherBin: String,
+        relaunchT3: Bool
+    ) -> String {
+        let email = emailHint(for: target, profileDir: profileDir)
         func shQuote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
         let emailFlag = email.map { " --email \(shQuote($0))" } ?? ""
-        let relaunchLine = relaunchT3 ? "\nenv -u ELECTRON_RUN_AS_NODE \(shQuote(switcherBin)) launch-t3 >/dev/null 2>&1 || true" : ""
-        let script = """
+        let relaunchLine = relaunchT3 ? "\n    env -u ELECTRON_RUN_AS_NODE \(shQuote(switcherBin)) launch-t3 >/dev/null 2>&1 || true" : ""
+        let vpnLabel = target.useHapp == true ? " (via ClaudeVPN)" : " (direct, no VPN)"
+        let safeName = target.name.replacingOccurrences(of: "\"", with: "").replacingOccurrences(of: "`", with: "").replacingOccurrences(of: "$", with: "")
+        return """
         #!/bin/zsh
         clear
         echo "======================================================"
         echo "  Claude Code CLI / T3 Code sign-in:"
-        echo "  \(target.name.replacingOccurrences(of: "\"", with: ""))"
+        echo "  \(safeName)\(vpnLabel)"
         echo "======================================================"
         echo ""
         export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
-        \(shQuote(bin)) auth login --claudeai\(emailFlag)
+        if ! \(shQuote(switcherBin)) ensure-vpn --account-id \(shQuote(target.id)); then
+          echo ""
+          echo "✗ Network / ClaudeVPN check failed for \(safeName). Sign-in aborted before opening browser."
+          rm -f "$0"
+          exit 1
+        fi
+        echo ""
+        \(shQuote(claudeBin)) auth login --claudeai\(emailFlag)
         rc=$?
         echo ""
         if [ $rc -eq 0 ]; then
-          if \(shQuote(switcherBin)) cli-save; then\(relaunchLine)
+          if \(shQuote(switcherBin)) cli-save --account-id \(shQuote(target.id)) --clear-on-mismatch; then\(relaunchLine)
             echo ""
             echo "✓ Done! Login saved to Claude Switcher. You can close this window."
-          else\(relaunchLine)
+          else
             echo ""
-            echo "⚠ Signed in, but Claude Switcher could not match/save the profile."
+            echo "✗ Sign-in was NOT saved because the authenticated account did not match \(safeName)."
+            echo "  Make sure you sign in with the right browser account and try again."
           fi
         else
           echo "✗ Sign-in did not finish (exit $rc)."\(relaunchLine)
         fi
         rm -f "$0"
         """
+    }
+
+    /// Opens Terminal.app with an interactive `claude auth login` command that verifies VPN state first,
+    /// saves the token strictly via `ClaudeSwitcher cli-save --account-id <id> --clear-on-mismatch`,
+    /// and optionally relaunches T3 Code once sign-in succeeds. Never blocks the menu bar UI.
+    @discardableResult
+    static func launchTerminalLogin(for target: Account, profileDir: URL? = nil, relaunchT3: Bool) -> Bool {
+        let switcherBin = Bundle.main.executablePath ?? CommandLine.arguments[0]
+        if fakeClaude, let hook = testTerminalLauncher {
+            let script = buildTerminalLoginScript(for: target, profileDir: profileDir, claudeBin: binaryPath ?? "/usr/local/bin/claude", switcherBin: switcherBin, relaunchT3: relaunchT3)
+            return hook(target, script, relaunchT3)
+        }
+        guard let bin = binaryPath else {
+            Log.write("ERROR cli login: claude binary not found")
+            return false
+        }
+        let email = emailHint(for: target, profileDir: profileDir)
+        let script = buildTerminalLoginScript(for: target, profileDir: profileDir, claudeBin: bin, switcherBin: switcherBin, relaunchT3: relaunchT3)
         let tmpDirPath = fm.fileExists(atPath: NSTemporaryDirectory()) ? NSTemporaryDirectory() : "/tmp"
         let tmp = URL(fileURLWithPath: tmpDirPath).appendingPathComponent("claude-cli-login-\(UUID().uuidString.prefix(8)).command")
         do {
@@ -792,7 +1226,7 @@ enum ClaudeCLI {
             p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
             p.arguments = ["-a", "Terminal", tmp.path]
             try p.run()
-            Log.write("cli login: opened Terminal for “\(target.name)” (email hint: \(email ?? "-"))")
+            Log.write("cli login: opened Terminal for “\(target.name)” (vpn=\(target.useHapp == true), email hint: \(email ?? "-"))")
             return true
         } catch {
             Log.write("ERROR cli login: could not open Terminal: \(error.localizedDescription)")
@@ -1431,25 +1865,28 @@ enum T3Code {
     }
 }
 
-// MARK: - VPN Happ
-// Happ (com.happ.www) understands the links happ://connect, happ://disconnect, happ://close.
-// Connected = the default route goes through utun and the xray core is running.
+// MARK: - VPN (ClaudeVPN: open-source xray-core + sing-box split-tunnel)
+// Managed by root-owned /usr/local/libexec/claude-vpn/ctl via passwordless sudoers rule.
+// Connected = default route goes through utun and both xray and sing-box cores are running.
 
 enum Happ {
-    static let bundleID = "com.happ.www"
+    static let ctlPath = "/usr/local/libexec/claude-vpn/ctl"
 
-    static var installed: Bool { NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) != nil }
-    static var app: NSRunningApplication? {
-        let apps = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).filter { !$0.isTerminated }
-        if let main = apps.first(where: { app in
-            guard let exe = app.executableURL?.resolvingSymlinksInPath().path,
-                  let expected = app.bundleURL.flatMap({ Bundle(url: $0)?.executableURL })?.resolvingSymlinksInPath().path else { return false }
-            return exe == expected
-        }) {
-            return main
-        }
-        return apps.first { $0.bundleURL.flatMap({ Bundle(url: $0)?.executableURL }) == nil }
+    /// Selftest hooks (used only when `fakeClaude == true`) so isolated tests can verify VPN ordering
+    /// and failure handling without touching the real ClaudeVPN daemon on macOS.
+    struct TestController {
+        var installed: () -> Bool = { true }
+        var isConnected: () -> Bool
+        var connect: () async -> Bool
+        var shutdown: () async -> Bool
     }
+    nonisolated(unsafe) static var testController: TestController?
+
+    static var installed: Bool {
+        if fakeClaude, let tc = testController { return tc.installed() }
+        return FileManager.default.isExecutableFile(atPath: ctlPath)
+    }
+    static var app: NSRunningApplication? { nil }
 
     static func run(_ path: String, _ args: [String]) -> (Int32, String) {
         let p = Process(); p.executableURL = URL(fileURLWithPath: path); p.arguments = args
@@ -1460,8 +1897,16 @@ enum Happ {
         return (p.terminationStatus, String(decoding: data, as: UTF8.self))
     }
 
+    static func runAsync(_ path: String, _ args: [String]) async -> (Int32, String) {
+        await Task.detached(priority: .userInitiated) {
+            run(path, args)
+        }.value
+    }
+
     static func defaultRouteInterface() -> String {
-        let (_, out) = run("/sbin/route", ["-n", "get", "default"])
+        // Query a public Anthropic IP rather than "default": sing-box auto_route installs split routes
+        // (0/1, 128/1 -> utun99) without replacing the system default entry on en0.
+        let (_, out) = run("/sbin/route", ["-n", "get", "160.79.104.10"])
         for l in out.split(separator: "\n") where l.contains("interface:") {
             return l.split(separator: ":").last.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
         }
@@ -1469,17 +1914,19 @@ enum Happ {
     }
 
     static func isConnected() -> Bool {
-        defaultRouteInterface().hasPrefix("utun") && run("/usr/bin/pgrep", ["-x", "xray"]).0 == 0
+        if fakeClaude, let tc = testController { return tc.isConnected() }
+        return defaultRouteInterface().hasPrefix("utun")
+            && run("/usr/bin/pgrep", ["-x", "xray"]).0 == 0
+            && run("/usr/bin/pgrep", ["-x", "sing-box"]).0 == 0
     }
 
     static func state() -> String {
-        "Happ \(app == nil ? "closed" : "open"), route: \(defaultRouteInterface()), xray: \(run("/usr/bin/pgrep", ["-x", "xray"]).0 == 0 ? "yes" : "no")"
-    }
-
-    static func send(_ cmd: String) {
-        Log.write("happ: opening happ://\(cmd)")
-        let cfg = NSWorkspace.OpenConfiguration(); cfg.activates = false
-        NSWorkspace.shared.open(URL(string: "happ://\(cmd)")!, configuration: cfg)
+        if fakeClaude, let tc = testController {
+            return "ClaudeVPN (mock) installed=\(tc.installed()), connected=\(tc.isConnected())"
+        }
+        let xray = run("/usr/bin/pgrep", ["-x", "xray"]).0 == 0 ? "yes" : "no"
+        let sb = run("/usr/bin/pgrep", ["-x", "sing-box"]).0 == 0 ? "yes" : "no"
+        return "ClaudeVPN route: \(defaultRouteInterface()), xray: \(xray), sing-box: \(sb)"
     }
 
     /// Checks that the internet really works through the tunnel: any HTTP response from api.anthropic.com.
@@ -1493,7 +1940,8 @@ enum Happ {
 
     static func sleep(_ s: Double) async { try? await Task.sleep(nanoseconds: UInt64(s * 1e9)) }
 
-    // --- external IP: through the VPN it must differ from the direct one; after Happ quits it is direct again.
+    // --- external IP: for Claude Switcher (in Claude process scope) and claude.ai edge it must be the VPN IP;
+    // after disconnecting it must be the direct residential IP again.
     struct IPInfo { let ip: String; let place: String }
 
     static var directIP: String? {
@@ -1506,6 +1954,9 @@ enum Happ {
     }
 
     static func publicIP() async -> IPInfo? {
+        if fakeClaude, let tc = testController {
+            return tc.isConnected() ? IPInfo(ip: "198.51.100.20", place: "NL, MockVPN") : IPInfo(ip: "203.0.113.10", place: "RS, MockDirect")
+        }
         let cfg = URLSessionConfiguration.ephemeral; cfg.timeoutIntervalForRequest = 8
         let session = URLSession(configuration: cfg)
         for _ in 1...2 {
@@ -1523,121 +1974,190 @@ enum Happ {
         return nil
     }
 
-    // --- the Happ service (happd, running as root) listens on the socket /tmp/happd.sock.
-    // macOS (tmp_cleaner, every midnight) deletes everything in /tmp that has not been touched for 3 days. On 20.11.2026
-    // the socket disappeared this way: the service was alive, but Happ said "Happ Client Service is unavailable. Please reinstall Happ".
-    // Only root can restart the service, so we ask the LaunchDaemon local.happ-updater
-    // (~/AccountChangeClaudeMac/happ-updater): it watches the repair-request file and restarts happd.
-    static let daemonSocket = "/tmp/happd.sock"
-    static let updaterDir = "/Users/Shared/HappUpdater"
-
-    static var serviceAlive: Bool {
-        var st = stat()
-        return lstat(daemonSocket, &st) == 0 && (st.st_mode & S_IFMT) == S_IFSOCK
+    /// Checks what IP the Anthropic/Cloudflare edge (`claude.ai/cdn-cgi/trace`) sees.
+    static func claudeTraceIP() async -> IPInfo? {
+        let cfg = URLSessionConfiguration.ephemeral; cfg.timeoutIntervalForRequest = 8
+        let session = URLSession(configuration: cfg)
+        for _ in 1...2 {
+            if let (d, _) = try? await session.data(from: URL(string: "https://claude.ai/cdn-cgi/trace")!),
+               let body = String(data: d, encoding: .utf8) {
+                var ip = ""; var loc = ""; var colo = ""
+                for line in body.split(separator: "\n") {
+                    if line.hasPrefix("ip=") { ip = String(line.dropFirst(3)).trimmingCharacters(in: .whitespacesAndNewlines) }
+                    else if line.hasPrefix("loc=") { loc = String(line.dropFirst(4)).trimmingCharacters(in: .whitespacesAndNewlines) }
+                    else if line.hasPrefix("colo=") { colo = String(line.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines) }
+                }
+                if !ip.isEmpty {
+                    let place = [loc, colo].filter { !$0.isEmpty }.joined(separator: ", ")
+                    return IPInfo(ip: ip, place: place)
+                }
+            }
+            await sleep(1.0)
+        }
+        return nil
     }
 
-    /// Check the Happ service: if the socket is there, refresh its timestamp so macOS does not delete it;
-    /// if it is gone, ask the updater to restart the service and quit Happ so it connects to the new one.
+    /// Negative split-tunnel check: external `/usr/bin/curl` is outside Claude scope and should see direct residential IP.
+    static func directCurlIP() async -> IPInfo? {
+        let (rc, out) = await runAsync("/usr/bin/curl", ["-s", "--max-time", "6", "https://ipinfo.io/json"])
+        guard rc == 0,
+              let data = out.data(using: .utf8),
+              let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let ip = o["ip"] as? String else { return nil }
+        let place = [o["country"], o["city"]].compactMap { $0 as? String }.joined(separator: ", ")
+        return IPInfo(ip: ip, place: place)
+    }
+
+    static var serviceAlive: Bool { installed }
+
     @discardableResult
-    static func ensureService() async -> Bool {
-        guard installed else { return false }
-        var waited = 0
-        while FileManager.default.fileExists(atPath: updaterDir + "/updating"), waited < 180 {
-            if waited == 0 { Log.write("happ: the updater is installing a new Happ version, waiting") }
-            await sleep(1); waited += 1
+    static func ensureService() async -> Bool { installed }
+
+    /// Starts ClaudeVPN split-tunnel via `ctl start` and verifies:
+    /// 1) api.anthropic.com responds,
+    /// 2) Claude Switcher process routes via VPN (process rule),
+    /// 3) claude.ai edge sees VPN IP (domain + FakeIP rule),
+    /// 4) non-Claude process (`/usr/bin/curl`) stays on direct residential IP (logged).
+    static func connect(prefetchedDirectIP: IPInfo? = nil) async -> Bool {
+        if fakeClaude, let tc = testController {
+            guard tc.installed() else {
+                Log.write("claude-vpn: ERROR, \(ctlPath) not found (mock)")
+                return false
+            }
+            return await tc.connect()
         }
-        if serviceAlive { utimes(daemonSocket, nil); return true }
-        Log.write("happ: service socket \(daemonSocket) is gone, asking happ-updater to restart the service")
-        let req = updaterDir + "/repair-request"
-        guard FileManager.default.createFile(atPath: req, contents: Data("\(Date())\n".utf8)) else {
-            Log.write("happ: ERROR, could not write \(req): is the updater installed? (sudo bash ~/AccountChangeClaudeMac/happ-updater/install.sh)")
+        guard installed else {
+            Log.write("claude-vpn: ERROR, \(ctlPath) not found")
             return false
         }
-        for _ in 0..<40 where !serviceAlive { await sleep(0.5) }    // up to 20 s
-        guard serviceAlive else { Log.write("happ: ERROR, the Happ service did not come up"); return false }
-        Log.write("happ: Happ service restarted")
-        if let a = app {
-            a.terminate()
-            for _ in 0..<20 where !a.isTerminated { await sleep(0.25) }
-            if !a.isTerminated { a.forceTerminate(); await sleep(1) }
-            Log.write("happ: quit Happ so that it connects to the new service when it starts")
-        }
-        return true
-    }
-
-    /// Launches Happ (if it is not running), connects and waits until the tunnel works.
-    static func connect(prefetchedDirectIP: IPInfo? = nil) async -> Bool {
-        await ensureService()
-        Log.write("happ: connecting. Now: \(state())")
+        Log.write("claude-vpn: connecting. Now: \(state())")
         if !isConnected() {
             let directInfo: IPInfo?
             if let prefetchedDirectIP { directInfo = prefetchedDirectIP }
             else { directInfo = await publicIP() }
-            if let d = directInfo { directIP = d.ip; Log.write("happ: direct IP before connecting: \(d.ip) (\(d.place))") }
-            else { Log.write("happ: could not get the direct IP (no internet?)") }
-            if app == nil, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
-                Log.write("happ: launching Happ.app before happ://connect")
-                let cfg = NSWorkspace.OpenConfiguration(); cfg.activates = false
-                _ = try? await NSWorkspace.shared.openApplication(at: url, configuration: cfg)
-                for _ in 0..<30 where app == nil { await sleep(0.1) }
-                await sleep(0.4)
-            }
-            for attempt in 1...3 {
-                send("connect")
-                let maxTicks = attempt == 1 ? 45 : 80   // ~6.7s first attempt, ~12s retry
-                for _ in 0..<maxTicks where !isConnected() { await sleep(0.15) }
-                if isConnected() { break }
-                Log.write("happ: attempt \(attempt) did not bring the tunnel up")
-            }
+            if let d = directInfo { directIP = d.ip; Log.write("claude-vpn: direct IP before connecting: \(d.ip) (\(d.place))") }
+            else { Log.write("claude-vpn: could not get the direct IP (no internet?)") }
+
+            let (rc, out) = await runAsync("/usr/bin/sudo", ["-n", ctlPath, "start"])
+            Log.write("claude-vpn: ctl start rc=\(rc) out=\(out.trimmingCharacters(in: .whitespacesAndNewlines))")
+            for _ in 0..<40 where !isConnected() { await sleep(0.15) }
         }
-        guard isConnected() else { Log.write("happ: ERROR, did not connect. \(state())"); return false }
-        // Run api.anthropic.com reachability probe and external IP check in parallel once tunnel is up.
+        guard isConnected() else {
+            Log.write("claude-vpn: ERROR, did not connect. \(state())")
+            return false
+        }
+
+        // Run Anthropic reachability, process-scope IP, claude.ai edge trace, and direct split check in parallel.
         async let probeTask: Bool = {
             for i in 1...5 {
-                if await probe() { Log.write("happ: internet through the tunnel works (check \(i)). \(state())"); return true }
+                if await probe() { Log.write("claude-vpn: api.anthropic.com reachable (check \(i)). \(state())"); return true }
                 await sleep(1.0)
             }
             return false
         }()
-        async let ipTask = publicIP()
-        let (online, vpnInfo) = await (probeTask, ipTask)
-        guard online else { Log.write("happ: ERROR, the tunnel is up but api.anthropic.com does not answer. \(state())"); return false }
-        let v: IPInfo?
-        if let vpnInfo { v = vpnInfo } else { v = await publicIP() }
-        guard let v else { Log.write("happ: ERROR, could not get the external IP through the tunnel"); return false }
-        if let d = directIP, d == v.ip {
-            Log.write("happ: ERROR, the external IP did not change (\(v.ip)): traffic bypasses the VPN"); return false
+        async let procIPTask = publicIP()
+        async let traceTask = claudeTraceIP()
+        async let directCheckTask = directCurlIP()
+
+        let (online, procIP, traceIP, macDirect) = await (probeTask, procIPTask, traceTask, directCheckTask)
+        guard online else {
+            Log.write("claude-vpn: ERROR, tunnel is up but api.anthropic.com does not answer. \(state())")
+            return false
+        }
+
+        let effectiveVPN = traceIP ?? procIP
+        guard let v = effectiveVPN else {
+            Log.write("claude-vpn: ERROR, could not verify external IP through the tunnel")
+            return false
+        }
+        if let d = directIP {
+            if let t = traceIP, t.ip == d {
+                Log.write("claude-vpn: ERROR, claude.ai edge still sees direct IP (\(t.ip))!")
+                return false
+            }
+            if let p = procIP, p.ip == d {
+                Log.write("claude-vpn: ERROR, Claude Switcher process IP did not change (\(p.ip)): process rule bypassed VPN!")
+                return false
+            }
+            if v.ip == d {
+                Log.write("claude-vpn: ERROR, external IP did not change (\(v.ip)): traffic bypasses the VPN")
+                return false
+            }
         }
         vpnIP = v.ip
-        Log.write("happ: ALL OK. Happ is running and connected, internet works. IP via VPN: \(v.ip) (\(v.place)); direct IP: \(directIP ?? "unknown")")
+        let splitNote = macDirect.map { "\($0.ip) (\($0.place))" } ?? "unavailable"
+        let traceNote = traceIP.map { "\($0.ip) (\($0.place))" } ?? "unavailable"
+        let procNote = procIP.map { "\($0.ip) (\($0.place))" } ?? "unavailable"
+        Log.write("claude-vpn: ALL OK. Connected. claude.ai trace: \(traceNote); process IP: \(procNote); Mac direct IP: \(splitNote)")
         return true
     }
 
-    /// Disconnects the VPN and fully quits Happ.
+    /// Stops ClaudeVPN split-tunnel via `ctl stop` and verifies IP returned to direct.
     @discardableResult
     static func shutdown() async -> Bool {
-        guard app != nil || isConnected() else { Log.write("happ: already closed"); return true }
-        Log.write("happ: disconnecting and quitting. Now: \(state())")
-        if app != nil && isConnected() {
-            send("disconnect")
-            for _ in 0..<60 where isConnected() { await sleep(0.15) }        // up to 9 s
+        if fakeClaude, let tc = testController {
+            guard tc.isConnected() else { Log.write("claude-vpn: already disconnected (mock)"); return true }
+            return await tc.shutdown()
         }
-        if app != nil {
-            send("close")
-            for _ in 0..<30 where app != nil { await sleep(0.15) }           // up to 4.5 s
+        guard isConnected() else { Log.write("claude-vpn: already disconnected"); return true }
+        Log.write("claude-vpn: disconnecting. Now: \(state())")
+        let (rc, out) = await runAsync("/usr/bin/sudo", ["-n", ctlPath, "stop"])
+        Log.write("claude-vpn: ctl stop rc=\(rc) out=\(out.trimmingCharacters(in: .whitespacesAndNewlines))")
+        for _ in 0..<40 where isConnected() { await sleep(0.15) }
+        guard !isConnected() else {
+            Log.write("claude-vpn: ERROR, tunnel is still up after ctl stop. \(state())")
+            return false
         }
-        if let a = app { Log.write("happ: did not quit on happ://close, terminating"); a.terminate()
-            for _ in 0..<30 where app != nil { await sleep(0.15) } }
-        if let a = app { a.forceTerminate(); await sleep(0.5) }
-        guard app == nil, !isConnected() else { Log.write("happ: ERROR, Happ did not quit or the tunnel is still up. \(state())"); return false }
-        // Wait until the network is direct again and check that the external IP is no longer the VPN one.
         var ip: IPInfo?
-        for _ in 1...3 { ip = await publicIP(); if ip != nil { break }; await sleep(1.0) }
-        guard let ip else { Log.write("happ: closed, no tunnel, but could not get the external IP (network still coming up?). \(state())"); return true }
-        if let v = vpnIP, v == ip.ip { Log.write("happ: ERROR, after quitting the IP is still the VPN one (\(ip.ip))"); return false }
+        for _ in 1...3 { ip = await publicIP(); if ip != nil { break }; await sleep(0.8) }
+        guard let ip else {
+            Log.write("claude-vpn: disconnected, no tunnel, but could not fetch external IP")
+            return true
+        }
+        if let v = vpnIP, v == ip.ip {
+            Log.write("claude-vpn: ERROR, after disconnect IP is still the VPN one (\(ip.ip))")
+            return false
+        }
         directIP = ip.ip
-        Log.write("happ: ALL OK. Happ fully quit, no tunnel, the IP is direct again: \(ip.ip) (\(ip.place))")
+        Log.write("claude-vpn: ALL OK. Disconnected, IP is direct again: \(ip.ip) (\(ip.place))")
         return true
+    }
+
+    /// Guarantees ClaudeVPN matches `target.useHapp`:
+    /// - for VPN accounts: verifies ClaudeVPN is installed, connected, and reachable (connecting if needed);
+    /// - for direct accounts: ensures ClaudeVPN is fully disconnected.
+    static func ensureForAccount(_ target: Account, prefetchedDirectIP: IPInfo? = nil) async -> (ok: Bool, errorTitle: String?, errorMessage: String?) {
+        if target.useHapp == true {
+            guard installed else {
+                Log.write("ERROR: ClaudeVPN is not installed (needed for “\(target.name)”)")
+                return (false,
+                        L("ClaudeVPN not found", "ClaudeVPN не найден"),
+                        L("“\(target.name)” needs ClaudeVPN, but \(ctlPath) is missing.",
+                          "Для «\(target.name)» нужен ClaudeVPN, но \(ctlPath) не найден."))
+            }
+            if isConnected() {
+                if fakeClaude, testController != nil { return (true, nil, nil) }
+                if await probe() { return (true, nil, nil) }
+                Log.write("claude-vpn: tunnel looked up but api.anthropic.com probe failed; re-running connect()")
+            }
+            guard await connect(prefetchedDirectIP: prefetchedDirectIP) else {
+                return (false,
+                        L("ClaudeVPN did not connect", "ClaudeVPN не подключился"),
+                        L("Action for “\(target.name)” was stopped so that you do not connect without ClaudeVPN. Details are in the log (menu → “Open log”).",
+                          "Действие для «\(target.name)» остановлено, чтобы не подключаться без ClaudeVPN. Подробности в журнале (меню → «Открыть журнал»)."))
+            }
+            return (true, nil, nil)
+        } else {
+            if isConnected() {
+                guard await shutdown() else {
+                    return (false,
+                            L("ClaudeVPN did not disconnect", "ClaudeVPN не отключился"),
+                            L("Action for “\(target.name)” was stopped so that this account does not use the VPN IP. Disconnect ClaudeVPN manually and try again.",
+                              "Действие для «\(target.name)» остановлено, чтобы этот аккаунт не использовал IP VPN. Отключите ClaudeVPN вручную и повторите попытку."))
+                }
+            }
+            return (true, nil, nil)
+        }
     }
 }
 
@@ -1648,6 +2168,22 @@ enum UsageCollector {
     static let switchFinishedNotification = Notification.Name("com.lemelson.claudeswitcher.usageRefreshDidFinish")
     static let stateFile = storeDir.appendingPathComponent("usage/state.json")
     static let launchAgentPlist = home.appendingPathComponent("Library/LaunchAgents/com.lemelson.claude-usage.plist")
+
+    /// Reads the latest collector poll status per Claude account UUID (lowercased -> e.g. "ok", "auth_rejected")
+    /// from `usage/state.json` so the menu can visually separate unavailable / on-hold accounts.
+    static func accountPollStatuses() -> [String: String] {
+        guard let data = try? Data(contentsOf: stateFile),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let accounts = root["accounts"] as? [[String: Any]] else { return [:] }
+        var out: [String: String] = [:]
+        for a in accounts {
+            guard let uuid = (a["uuid"] as? String)?.lowercased(), !uuid.isEmpty,
+                  let lastPoll = a["lastPoll"] as? [String: Any],
+                  let status = lastPoll["status"] as? String, !status.isEmpty else { continue }
+            out[uuid] = status
+        }
+        return out
+    }
 
     private static func isValidCollector(python: String, tick: String) -> Bool {
         tick.hasSuffix("/usage/tick.py")
@@ -1684,8 +2220,10 @@ enum UsageCollector {
 
     /// The `tick.py` arguments of a switch pass. Claude: `--account <uuid>` (the account the pass must find
     /// active). Codex: `--provider codex` (the Claude side did not change: only the Codex block and spend24h).
+    /// Antigravity: plain `--switch` (runs a normal switch refresh pass).
     static func tickArguments(tick: String, uuid: String, provider: String) -> [String] {
         if provider == "codex" { return [tick, "--switch", "--provider", "codex"] }
+        if provider == "antigravity" { return [tick, "--switch", "--provider", "antigravity"] }
         return uuid.isEmpty ? [tick, "--switch"] : [tick, "--switch", "--account", uuid]
     }
 
@@ -1857,6 +2395,37 @@ enum CodexAccounts {
         return obj
     }
 
+    /// Checks internal consistency of a Codex `auth.json` across `tokens.account_id`, `id_token` JWT, and
+    /// `access_token` JWT (when present). Returns nil if consistent, or a human-readable mismatch reason.
+    static func identityIntegrityError(authFile: URL) -> String? {
+        guard let data = try? Data(contentsOf: authFile),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        let tokens = obj["tokens"] as? [String: Any] ?? [:]
+        let topId = norm(tokens["account_id"])
+        let idClaims = (tokens["id_token"] as? String).map(jwtClaims) ?? [:]
+        let idAuth = idClaims["https://api.openai.com/auth"] as? [String: Any] ?? [:]
+        let idTokId = norm(idAuth["chatgpt_account_id"])
+        let idEmail = norm(idClaims["email"])
+
+        if let topId, let idTokId, topId != idTokId {
+            return "tokens.account_id (\(topId)) != id_token chatgpt_account_id (\(idTokId))"
+        }
+        let refId = topId ?? idTokId
+
+        if let atStr = tokens["access_token"] as? String, atStr.split(separator: ".").count >= 2 {
+            let atClaims = jwtClaims(atStr)
+            let atAuth = atClaims["https://api.openai.com/auth"] as? [String: Any] ?? [:]
+            if let atId = norm(atAuth["chatgpt_account_id"]), let refId, atId != refId {
+                return "access_token chatgpt_account_id (\(atId)) != auth.json account_id (\(refId))"
+            }
+            let atProf = atClaims["https://api.openai.com/profile"] as? [String: Any] ?? [:]
+            if let atEmail = norm(atProf["email"]), let idEmail, atEmail != idEmail {
+                return "access_token email (\(emailUuid(atEmail))) != id_token email (\(emailUuid(idEmail)))"
+            }
+        }
+        return nil
+    }
+
     /// (account id, e-mail, raw plan) of a Codex auth.json, read-only.
     static func identity(authFile: URL) -> (id: String?, email: String?, plan: String?)? {
         guard let data = try? Data(contentsOf: authFile),
@@ -2006,6 +2575,689 @@ enum CodexAccounts {
     }
 }
 
+// MARK: - Controlling Antigravity.app
+
+enum AntigravityApp {
+    struct TestController {
+        var isRunning: () -> Bool
+        var quit: () async -> Bool
+        var launch: () async -> pid_t?
+    }
+    nonisolated(unsafe) static var testController: TestController?
+
+    static var running: NSRunningApplication? {
+        if fakeClaude { return nil }
+        return realRunning
+    }
+    static var realRunning: NSRunningApplication? {
+        NSRunningApplication.runningApplications(withBundleIdentifier: antigravityBundleID)
+            .first { !$0.isTerminated && $0.activationPolicy != .prohibited }
+    }
+    static var isRunningNow: Bool {
+        if let tc = testController { return tc.isRunning() }
+        return running != nil
+    }
+    static var appURL: URL? {
+        NSWorkspace.shared.urlForApplication(withBundleIdentifier: antigravityBundleID)
+            ?? (fm.fileExists(atPath: "/Applications/Antigravity.app") ? URL(fileURLWithPath: "/Applications/Antigravity.app") : nil)
+    }
+
+    @MainActor
+    static func quit() async -> Bool {
+        if let tc = testController { return await tc.quit() }
+        guard let app = running else { Log.write("quit: Antigravity is not running"); return true }
+        Log.write("quit: quitting Antigravity (pid \(app.processIdentifier))")
+        app.terminate()
+        for _ in 0..<200 {
+            if app.isTerminated || running == nil { break }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        if let still = running {
+            Log.write("quit: Antigravity did not terminate gracefully, forcing")
+            still.forceTerminate()
+            for _ in 0..<40 where running != nil { try? await Task.sleep(nanoseconds: 100_000_000) }
+        }
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        // Wait for Antigravity helper processes (language_server / agy acp) to exit before Keychain swap.
+        for _ in 0..<30 {
+            let (rc1, _) = Happ.run("/usr/bin/pgrep", ["-f", "Antigravity\\.app/Contents/Resources/bin/language_server"])
+            if rc1 != 0 { break }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        Log.write("quit: \(running == nil ? "Antigravity closed" : "Antigravity still running")")
+        return running == nil
+    }
+
+    @MainActor
+    static func waitForCliHelpersToExit() async {
+        if fakeClaude { return }
+        for _ in 0..<30 {
+            let (rc1, _) = Happ.run("/usr/bin/pgrep", ["-f", "Antigravity\\.app/Contents/Resources/bin/language_server"])
+            let (rc2, _) = Happ.run("/usr/bin/pgrep", ["-f", "/agy acp"])
+            if rc1 != 0 && rc2 != 0 { break }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+    }
+
+    @MainActor
+    @discardableResult
+    static func launchAndWait() async -> pid_t? {
+        if let tc = testController { return await tc.launch() }
+        if fakeClaude { Log.write("launch: (self-test) Antigravity would be launched"); return nil }
+        guard let url = appURL else { Log.write("launch: Antigravity.app not found"); return nil }
+        Log.write("launch: launching Antigravity (\(url.path))")
+        return await AppLaunch.launchLive(label: "Antigravity", bundleID: antigravityBundleID, appURL: url)
+    }
+}
+
+// MARK: - Antigravity accounts
+// Antigravity (App 2.0, agy CLI, and T3 Code's antigravity-acp) shares one live OAuth credential in macOS
+// Keychain under service="gemini", account="antigravity", encoded as `go-keyring-base64:<base64(json)>`.
+// Each saved account keeps its credential JSON in its own Keychain item `ClaudeSwitcher-antigravity-<id>`
+// (never in accounts.json, never in logs). Switching saves the leaving account's live credential, refreshes
+// the target access token if needed, writes the live Keychain entry, and restarts Antigravity / T3 Code.
+
+struct DiscoveredAntigravityAccount {
+    var saved: AntigravityAccount?
+    var email: String
+    var displayName: String
+    var planName: String?
+    var isActive: Bool
+    var hasStoredCredential: Bool
+    var poisonedReason: String? = nil
+
+    var key: String { saved?.id ?? "live:\(email)" }
+    var stateUuid: String { CodexAccounts.emailUuid(email) }
+}
+
+enum AntigravityAccounts {
+    static let liveKeychainService = "gemini"
+    static let liveKeychainAccount = "antigravity"
+    static let goKeyringPrefix = "go-keyring-base64:"
+    static let fakeLiveKeychainKey = "__antigravity_live__"
+    static let consumerClientID = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
+    static let tokenURL = URL(string: "https://oauth2.googleapis.com/token")!
+    static let userInfoURL = URL(string: "https://www.googleapis.com/oauth2/v2/userinfo")!
+    static let loadCodeAssistURL = URL(string: "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist")!
+    static let oauthUserAgent = "vscode/1.X.X (Antigravity/4.3.0)"
+    static let cloudCodeUserAgent = "antigravity/hub/2.9.1 darwin/arm64"
+
+    static func profileKeychainService(_ id: String) -> String { "ClaudeSwitcher-antigravity-\(id)" }
+
+    static var geminiDir: URL {
+        if let p = ProcessInfo.processInfo.environment["CLAUDE_SWITCHER_GEMINI_DIR"] {
+            return URL(fileURLWithPath: p)
+        }
+        return home.appendingPathComponent(".gemini")
+    }
+
+    static var fallbackFiles: [URL] {
+        [
+            geminiDir.appendingPathComponent("jetski-standalone-oauth-token"),
+            geminiDir.appendingPathComponent("antigravity-cli/antigravity-oauth-token"),
+        ]
+    }
+
+    static var defaultProjectIdFile: URL {
+        geminiDir.appendingPathComponent("antigravity-cli/cache/default_project_id.txt")
+    }
+
+    static var switchLedgerFile: URL {
+        storeDir.appendingPathComponent("usage/antigravity-switches.jsonl")
+    }
+
+    static func appendSwitchLedger(fromEmail: String?, toEmail: String) {
+        let toUid = CodexAccounts.emailUuid(toEmail.lowercased())
+        let fromUid: Any = fromEmail.map { CodexAccounts.emailUuid($0.lowercased()) } ?? NSNull()
+        let rec: [String: Any] = ["ts": Int(Date().timeIntervalSince1970), "from": fromUid, "to": toUid, "source": "switcher"]
+        guard let data = try? JSONSerialization.data(withJSONObject: rec, options: [.sortedKeys]),
+              let line = String(data: data, encoding: .utf8) else { return }
+        try? fm.createDirectory(at: switchLedgerFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let bytes = Data((line + "\n").utf8)
+        if fm.fileExists(atPath: switchLedgerFile.path),
+           let h = try? FileHandle(forWritingTo: switchLedgerFile) {
+            h.seekToEndOfFile(); h.write(bytes); try? h.close()
+        } else {
+            try? bytes.write(to: switchLedgerFile, options: .atomic)
+        }
+    }
+
+    static func clearDefaultProjectCache() {
+        if fm.fileExists(atPath: defaultProjectIdFile.path) {
+            try? fm.removeItem(at: defaultProjectIdFile)
+        }
+    }
+
+    /// Strips bulky optional fields (such as raw JWT `id_token`) when a JSON payload would exceed
+    /// `security -i`'s 4096-byte stdin line limit, keeping tokens off process arguments.
+    static func compactPayloadJson(_ payloadJson: String) -> String {
+        guard payloadJson.utf8.count > 1600,
+              let data = payloadJson.data(using: .utf8),
+              var obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              obj["id_token"] != nil else {
+            return payloadJson
+        }
+        if obj["id_token_email"] == nil, let idTok = obj["id_token"] as? String,
+           let em = CodexAccounts.norm(CodexAccounts.jwtClaims(idTok)["email"]) {
+            obj["id_token_email"] = em
+        }
+        obj.removeValue(forKey: "id_token")
+        guard let compact = try? JSONSerialization.data(withJSONObject: obj, options: [.withoutEscapingSlashes]) else {
+            return payloadJson
+        }
+        return String(decoding: compact, as: UTF8.self)
+    }
+
+    private static let secretLock = NSLock()
+    nonisolated(unsafe) private static var cachedClientSecret: String?
+
+    /// Discovers candidate Google OAuth client secrets from env or installed agy / Antigravity.app binaries
+    /// so no client secret is hardcoded in source.
+    static func candidateClientSecrets() -> [String] {
+        var result: [String] = []
+        secretLock.lock()
+        if let cached = cachedClientSecret { result.append(cached) }
+        secretLock.unlock()
+        if let envSec = ProcessInfo.processInfo.environment["ANTIGRAVITY_OAUTH_CLIENT_SECRET"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !envSec.isEmpty {
+            if !result.contains(envSec) { result.append(envSec) }
+        }
+        let paths = [
+            home.appendingPathComponent(".local/bin/agy").path,
+            "/Applications/Antigravity.app/Contents/Resources/bin/language_server",
+            "/Applications/Antigravity.app/Contents/Resources/bin/language_server_macos",
+            "/Applications/Antigravity.app/Contents/Resources/app/extensions/antigravity/bin/language_server_macos_arm",
+            "/Applications/Antigravity.app/Contents/Resources/app/extensions/antigravity/bin/language_server_macos",
+            "/Applications/Antigravity.app/Contents/Resources/app/out/main.js",
+        ]
+        let marker = Data("GOCSPX-".utf8)
+        func isTokenChar(_ b: UInt8) -> Bool {
+            (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95
+        }
+        for path in paths where fm.fileExists(atPath: path) {
+            guard let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: [.mappedIfSafe]) else { continue }
+            var search = data.startIndex..<data.endIndex
+            var foundAny = false
+            while let range = data.range(of: marker, in: search) {
+                search = range.upperBound..<data.endIndex
+                let end = range.upperBound + 28
+                guard end <= data.endIndex else { continue }
+                let slice = data[range.lowerBound..<end]
+                guard slice.allSatisfy(isTokenChar),
+                      let str = String(data: slice, encoding: .ascii) else { continue }
+                if !result.contains(str) { result.append(str) }
+                foundAny = true
+            }
+            if foundAny { break }
+        }
+        return result
+    }
+
+    static func rememberClientSecret(_ sec: String) {
+        secretLock.lock()
+        cachedClientSecret = sec
+        secretLock.unlock()
+    }
+
+    static func encodeGoKeyring(_ payloadJson: String) -> String {
+        goKeyringPrefix + Data(payloadJson.utf8).base64EncodedString()
+    }
+
+    static func decodeGoKeyring(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasPrefix(goKeyringPrefix) {
+            let b64 = String(trimmed.dropFirst(goKeyringPrefix.count))
+            guard let data = Data(base64Encoded: b64) else { return nil }
+            return String(data: data, encoding: .utf8)
+        }
+        return trimmed
+    }
+
+    struct ParsedPayload {
+        let jsonString: String
+        let object: [String: Any]
+        let email: String?
+        let jwtEmail: String?
+        let refreshToken: String?
+        let accessToken: String?
+        let expiryDate: Date?
+
+        var hasToken: Bool {
+            !(refreshToken ?? "").isEmpty || !(accessToken ?? "").isEmpty
+        }
+    }
+
+    static func parseDate(_ s: String?) -> Date? {
+        guard let s, !s.isEmpty else { return nil }
+        let f1 = ISO8601DateFormatter()
+        f1.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = f1.date(from: s) { return d }
+        let f2 = ISO8601DateFormatter()
+        f2.formatOptions = [.withInternetDateTime]
+        return f2.date(from: s)
+    }
+
+    static func parsePayload(_ rawOrJson: String) -> ParsedPayload? {
+        guard let jsonStr = decodeGoKeyring(rawOrJson),
+              let data = jsonStr.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        let tok = obj["token"] as? [String: Any]
+        let rt = (tok?["refresh_token"] as? String) ?? (obj["refresh_token"] as? String)
+        let at = (tok?["access_token"] as? String) ?? (obj["access_token"] as? String)
+        let expStr = (tok?["expiry"] as? String) ?? (obj["expiry"] as? String)
+        let jwtEmail = (obj["id_token"] as? String).flatMap { CodexAccounts.norm(CodexAccounts.jwtClaims($0)["email"]) }
+        let fieldEmail = CodexAccounts.norm(obj["id_token_email"]) ?? CodexAccounts.norm(obj["email"])
+        let email = fieldEmail ?? jwtEmail
+        return ParsedPayload(
+            jsonString: jsonStr,
+            object: obj,
+            email: email,
+            jwtEmail: jwtEmail,
+            refreshToken: rt?.trimmingCharacters(in: .whitespacesAndNewlines),
+            accessToken: at?.trimmingCharacters(in: .whitespacesAndNewlines),
+            expiryDate: parseDate(expStr)
+        )
+    }
+
+    /// Validates that an Antigravity payload has a valid email, at least one non-empty OAuth token,
+    /// consistent `id_token_email` vs JWT `id_token`, and matches `expectedEmail` when provided.
+    /// Returns nil when valid, or a non-secret error description (using hashed email IDs, never raw tokens/emails).
+    static func validatePayload(_ payload: ParsedPayload, expectedEmail: String? = nil) -> String? {
+        guard let email = payload.email, !email.isEmpty else {
+            return "missing email in Antigravity payload"
+        }
+        guard payload.hasToken else {
+            return "missing access_token and refresh_token in Antigravity payload"
+        }
+        if let jwtEmail = payload.jwtEmail, jwtEmail != email {
+            return "id_token JWT email (\(CodexAccounts.emailUuid(jwtEmail))) != id_token_email (\(CodexAccounts.emailUuid(email)))"
+        }
+        if let exp = CodexAccounts.norm(expectedEmail), email != exp {
+            return "stored payload email (\(CodexAccounts.emailUuid(email))) != expected account (\(CodexAccounts.emailUuid(exp)))"
+        }
+        return nil
+    }
+
+    // --- Live Keychain (`service="gemini"`, `account="antigravity"`)
+
+    static func readLiveRaw() -> String? {
+        if cliKeychainFakeFile != nil {
+            return ClaudeCLI.readKeychain(service: fakeLiveKeychainKey)
+        }
+        let (rc, out) = Happ.run("/usr/bin/security", [
+            "find-generic-password", "-s", liveKeychainService, "-a", liveKeychainAccount, "-w",
+        ])
+        guard rc == 0 else { return nil }
+        let trimmed = out.trimmingCharacters(in: .newlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    static func readLivePayload() -> ParsedPayload? {
+        readLiveRaw().flatMap(parsePayload)
+    }
+
+    static func currentEmail() -> String? {
+        readLivePayload()?.email
+    }
+
+    /// Writes `payloadJson` into macOS Keychain (`gemini` / `antigravity`) as `go-keyring-base64:<b64>`
+    /// without `-A`/`-T` so macOS preserves the existing ACL and does not prompt on every switch.
+    /// Rolls back Keychain if syncing an existing fallback file fails.
+    static func writeLivePayloadJson(_ payloadJson: String) throws {
+        let compact = compactPayloadJson(payloadJson)
+        let encoded = encodeGoKeyring(compact)
+        let previousRaw = readLiveRaw()
+        func writeEncoded(_ val: String) throws {
+            if cliKeychainFakeFile != nil {
+                try ClaudeCLI.writeKeychain(service: fakeLiveKeychainKey, value: val)
+                return
+            }
+            guard val.utf8.count < 3500 else {
+                throw SwitchError.message(L("Antigravity credential payload is unexpectedly large; refusing to pass via argv.",
+                                            "Слишком большой размер токена Antigravity; отмена записи."))
+            }
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+            p.standardOutput = FileHandle.nullDevice
+            let errPipe = Pipe()
+            p.standardError = errPipe
+            let script = "add-generic-password -U -s \"\(liveKeychainService)\" -a \"\(liveKeychainAccount)\" -w \"\(val)\"\n"
+            p.arguments = ["-i"]
+            let inPipe = Pipe()
+            p.standardInput = inPipe
+            try p.run()
+            inPipe.fileHandleForWriting.write(Data(script.utf8))
+            try? inPipe.fileHandleForWriting.close()
+            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            guard p.terminationStatus == 0 else {
+                let errStr = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                throw SwitchError.message(L("Keychain write failed for Antigravity (code \(p.terminationStatus)): \(errStr)",
+                                            "Не удалось записать токен Antigravity в связку ключей (код \(p.terminationStatus)): \(errStr)"))
+            }
+        }
+        try writeEncoded(encoded)
+        // Keep existing fallback files in sync; on failure roll back Keychain cleanly.
+        do {
+            for url in fallbackFiles where fm.fileExists(atPath: url.path) {
+                try Data(compact.utf8).write(to: url, options: .atomic)
+                try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            }
+        } catch {
+            if let previousRaw { try? writeEncoded(previousRaw) }
+            throw error
+        }
+    }
+
+    /// Returns an error description if the stored Keychain entry for `account` is corrupted, missing tokens,
+    /// or belongs to a different email; returns nil if absent or valid.
+    static func storedPayloadError(for account: AntigravityAccount) -> String? {
+        guard let raw = ClaudeCLI.readKeychain(service: profileKeychainService(account.id)) else { return nil }
+        guard let parsed = parsePayload(raw) else {
+            return "corrupted Antigravity Keychain JSON"
+        }
+        return validatePayload(parsed, expectedEmail: account.email)
+    }
+
+    static func readStoredPayload(for account: AntigravityAccount) -> ParsedPayload? {
+        guard let raw = ClaudeCLI.readKeychain(service: profileKeychainService(account.id)),
+              let parsed = parsePayload(raw),
+              validatePayload(parsed, expectedEmail: account.email) == nil else { return nil }
+        return parsed
+    }
+
+    static func writeStoredPayloadJson(_ payloadJson: String, for account: AntigravityAccount) throws {
+        guard let parsed = parsePayload(payloadJson) else {
+            throw SwitchError.message(L("Refusing to save invalid Antigravity token JSON.",
+                                        "Отказ сохранить повреждённый JSON токена Antigravity."))
+        }
+        if let err = validatePayload(parsed, expectedEmail: account.email) {
+            Log.write("ERROR antigravity writeStoredPayloadJson refused for \(CodexAccounts.emailUuid(account.email)): \(err)")
+            throw SwitchError.message(L("Refusing to save Antigravity token: \(err).",
+                                        "Отказ сохранить токен Antigravity: \(err)."))
+        }
+        try ClaudeCLI.writeKeychain(service: profileKeychainService(account.id), value: compactPayloadJson(payloadJson))
+    }
+
+    static func deleteStoredPayload(for account: AntigravityAccount) {
+        ClaudeCLI.deleteKeychain(service: profileKeychainService(account.id))
+    }
+
+    static func normalizePlanName(paidId: String?, paidName: String?, curId: String?, curName: String?) -> String? {
+        let joined = [paidId, paidName, curId, curName].compactMap { $0?.lowercased() }.joined(separator: " ")
+        if joined.contains("ultra-lite") || joined.contains("ultra_lite") { return "Ultra 5x" }
+        if joined.contains("g1-ultra-tier") { return "Ultra 20x" }
+        if joined.contains("ultra") { return "Ultra" }
+        if joined.contains("pro") { return "Pro" }
+        if joined.contains("plus") { return "Plus" }
+        if joined.contains("free") { return "Free" }
+        if let n = paidName, !n.isEmpty { return n }
+        if let n = curName, !n.isEmpty, n.lowercased() != "antigravity" { return n }
+        return nil
+    }
+
+    struct ExchangeResult {
+        let email: String
+        let planName: String?
+        let payloadJson: String
+        let hasAicodeScope: Bool
+    }
+
+    private static func formEncoded(_ pairs: [(String, String)]) -> Data {
+        var cs = CharacterSet.alphanumerics
+        cs.insert(charactersIn: "-._~")
+        let s = pairs.map { k, v in
+            "\(k.addingPercentEncoding(withAllowedCharacters: cs) ?? k)=\(v.addingPercentEncoding(withAllowedCharacters: cs) ?? v)"
+        }.joined(separator: "&")
+        return Data(s.utf8)
+    }
+
+    /// Exchanges a Google OAuth refresh token directly with oauth2.googleapis.com, fetches user email
+    /// and Antigravity plan tier directly from Google, and builds the exact `agy`-compatible JSON payload.
+    static func exchangeRefreshToken(_ rawToken: String) async throws -> ExchangeResult {
+        let rt = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rt.isEmpty else {
+            throw SwitchError.message(L("Refresh token is empty.", "Токен обновления пустой."))
+        }
+        let secrets = candidateClientSecrets()
+        guard !secrets.isEmpty else {
+            throw SwitchError.message(L("Could not find Antigravity OAuth client in installed agy / Antigravity.app.",
+                                        "Не удалось найти OAuth-клиент Antigravity в установленных agy / Antigravity.app."))
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 15
+        cfg.timeoutIntervalForResource = 20
+        let session = URLSession(configuration: cfg)
+        defer { session.invalidateAndCancel() }
+
+        var tokenBody: [String: Any]?
+        var lastError = "OAuth exchange failed"
+
+        for sec in secrets {
+            var req = URLRequest(url: tokenURL)
+            req.httpMethod = "POST"
+            req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+            req.setValue(oauthUserAgent, forHTTPHeaderField: "User-Agent")
+            req.httpBody = formEncoded([
+                ("client_id", consumerClientID),
+                ("client_secret", sec),
+                ("refresh_token", rt),
+                ("grant_type", "refresh_token"),
+            ])
+            let (data, resp) = try await session.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+            if code >= 200 && code < 300, (obj["access_token"] as? String)?.isEmpty == false {
+                rememberClientSecret(sec)
+                tokenBody = obj
+                break
+            }
+            let errCode = (obj["error"] as? String) ?? ""
+            let errDesc = (obj["error_description"] as? String) ?? ""
+            lastError = "HTTP \(code): \(errCode) \(errDesc)".trimmingCharacters(in: .whitespaces)
+            if errCode == "invalid_client" { continue }
+            // Non-client error (e.g. invalid_grant) means the client matched and Google rejected the token itself.
+            rememberClientSecret(sec)
+            break
+        }
+
+        guard let tok = tokenBody,
+              let accessToken = tok["access_token"] as? String, !accessToken.isEmpty else {
+            throw SwitchError.message(L("Google rejected this refresh token (\(lastError)).",
+                                        "Google отклонил этот refresh token (\(lastError))."))
+        }
+
+        let expiresIn = (tok["expires_in"] as? Int) ?? Int((tok["expires_in"] as? Double) ?? 3599)
+        let effectiveRT = ((tok["refresh_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? rt
+        let scope = (tok["scope"] as? String) ?? ""
+        let hasAicode = scope.isEmpty || scope.split(separator: " ").contains { $0.lowercased() == "https://www.googleapis.com/auth/aicode" }
+
+        // 1. Resolve email via userinfo (or id_token fallback)
+        var email: String? = (tok["id_token"] as? String).flatMap { CodexAccounts.norm(CodexAccounts.jwtClaims($0)["email"]) }
+        var uReq = URLRequest(url: userInfoURL)
+        uReq.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        if let (uData, uResp) = try? await session.data(for: uReq),
+           (uResp as? HTTPURLResponse)?.statusCode == 200,
+           let uObj = try? JSONSerialization.jsonObject(with: uData) as? [String: Any],
+           let uEmail = CodexAccounts.norm(uObj["email"]) {
+            email = uEmail
+        }
+        guard let resolvedEmail = email else {
+            throw SwitchError.message(L("Google returned a token, but the account email could not be determined.",
+                                        "Google принял токен, но не удалось определить email аккаунта."))
+        }
+
+        // 2. Detect plan via loadCodeAssist (best-effort)
+        var planName: String? = nil
+        var lReq = URLRequest(url: loadCodeAssistURL)
+        lReq.httpMethod = "POST"
+        lReq.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        lReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        lReq.setValue(cloudCodeUserAgent, forHTTPHeaderField: "User-Agent")
+        lReq.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "metadata": ["ideType": "ANTIGRAVITY", "platform": "PLATFORM_UNSPECIFIED", "pluginType": "GEMINI"],
+        ])
+        if let (lData, lResp) = try? await session.data(for: lReq),
+           (lResp as? HTTPURLResponse)?.statusCode == 200,
+           let lc = try? JSONSerialization.jsonObject(with: lData) as? [String: Any] {
+            let paid = lc["paidTier"] as? [String: Any]
+            let cur = lc["currentTier"] as? [String: Any]
+            planName = normalizePlanName(
+                paidId: paid?["id"] as? String,
+                paidName: paid?["name"] as? String,
+                curId: cur?["id"] as? String,
+                curName: cur?["name"] as? String
+            )
+        }
+
+        // 3. Build native `agy`-compatible Keychain JSON (compact, under `security -i` line buffer)
+        let expiryFmt = ISO8601DateFormatter()
+        expiryFmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let expiryStr = expiryFmt.string(from: Date().addingTimeInterval(TimeInterval(expiresIn)))
+        let payload: [String: Any] = [
+            "token": [
+                "access_token": accessToken,
+                "token_type": (tok["token_type"] as? String) ?? "Bearer",
+                "refresh_token": effectiveRT,
+                "expiry": expiryStr,
+                "expires_in": expiresIn,
+            ],
+            "auth_method": "consumer",
+            "id_token_email": resolvedEmail,
+        ]
+        let payloadData = try JSONSerialization.data(withJSONObject: payload, options: [.withoutEscapingSlashes])
+        let payloadJson = String(decoding: payloadData, as: UTF8.self)
+        return ExchangeResult(email: resolvedEmail, planName: planName, payloadJson: payloadJson, hasAicodeScope: hasAicode)
+    }
+
+    static func defaultDisplayName(for email: String) -> String {
+        let local = email.split(separator: "@").first.map(String.init) ?? email
+        return local.isEmpty ? email : local
+    }
+
+    /// Syncs the live Keychain credential back to a matching saved account so fresh tokens are never lost.
+    /// Refuses to overwrite a saved profile if the live payload is invalid, missing tokens, or has mismatched JWT email.
+    @discardableResult
+    static func syncLiveToMatchingProfile(in profiles: Profiles) -> AntigravityAccount? {
+        guard let live = readLivePayload(), let email = live.email else { return nil }
+        if let err = validatePayload(live) {
+            Log.write("WARN antigravity syncLive refused (\(CodexAccounts.emailUuid(email))): \(err)")
+            return nil
+        }
+        guard let idx = profiles.store.antigravityAccounts.firstIndex(where: { $0.email.lowercased() == email }) else {
+            return nil
+        }
+        let existing = profiles.store.antigravityAccounts[idx]
+        if let stored = readStoredPayload(for: existing), stored.jsonString == live.jsonString {
+            return existing
+        }
+        do {
+            try writeStoredPayloadJson(live.jsonString, for: existing)
+            profiles.store.antigravityAccounts[idx].savedAt = Date()
+            profiles.save()
+            return profiles.store.antigravityAccounts[idx]
+        } catch {
+            Log.write("WARN antigravity syncLive write failed (\(CodexAccounts.emailUuid(email))): \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    /// Saves the currently signed-in Antigravity Keychain account into `Claude Switcher`.
+    @discardableResult
+    static func saveCurrent(in profiles: Profiles, name: String? = nil, planName: String? = nil) throws -> AntigravityAccount? {
+        guard let live = readLivePayload(), let email = live.email else { return nil }
+        if let err = validatePayload(live) {
+            throw SwitchError.message(L("Current Antigravity Keychain entry is invalid (\(err)).",
+                                        "Текущая запись Antigravity в связке ключей некорректна (\(err))."))
+        }
+        let trimmedName = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let idx = profiles.store.antigravityAccounts.firstIndex(where: { $0.email.lowercased() == email }) {
+            if let trimmedName, !trimmedName.isEmpty { profiles.store.antigravityAccounts[idx].name = trimmedName }
+            if let planName, !planName.isEmpty { profiles.store.antigravityAccounts[idx].planName = planName }
+            profiles.store.antigravityAccounts[idx].savedAt = Date()
+            try writeStoredPayloadJson(live.jsonString, for: profiles.store.antigravityAccounts[idx])
+            profiles.save()
+            return profiles.store.antigravityAccounts[idx]
+        }
+        let account = AntigravityAccount(
+            id: UUID().uuidString,
+            name: (trimmedName?.isEmpty == false ? trimmedName! : defaultDisplayName(for: email)),
+            email: email,
+            planName: planName,
+            savedAt: Date()
+        )
+        try writeStoredPayloadJson(live.jsonString, for: account)
+        profiles.store.antigravityAccounts.append(account)
+        profiles.save()
+        return account
+    }
+
+    /// Validates a refresh token against Google OAuth and saves/updates the account in `Claude Switcher`.
+    @discardableResult
+    static func addByRefreshToken(_ refreshToken: String, name: String?, in profiles: Profiles) async throws -> (account: AntigravityAccount, hasAicodeScope: Bool) {
+        let ex = try await exchangeRefreshToken(refreshToken)
+        let trimmedName = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let idx = profiles.store.antigravityAccounts.firstIndex(where: { $0.email.lowercased() == ex.email }) {
+            if let trimmedName, !trimmedName.isEmpty { profiles.store.antigravityAccounts[idx].name = trimmedName }
+            if let p = ex.planName { profiles.store.antigravityAccounts[idx].planName = p }
+            profiles.store.antigravityAccounts[idx].savedAt = Date()
+            try writeStoredPayloadJson(ex.payloadJson, for: profiles.store.antigravityAccounts[idx])
+            profiles.save()
+            return (profiles.store.antigravityAccounts[idx], ex.hasAicodeScope)
+        }
+        let account = AntigravityAccount(
+            id: UUID().uuidString,
+            name: (trimmedName?.isEmpty == false ? trimmedName! : defaultDisplayName(for: ex.email)),
+            email: ex.email,
+            planName: ex.planName,
+            savedAt: Date()
+        )
+        try writeStoredPayloadJson(ex.payloadJson, for: account)
+        profiles.store.antigravityAccounts.append(account)
+        profiles.save()
+        return (account, ex.hasAicodeScope)
+    }
+
+    static func discover(in profiles: Profiles) -> [DiscoveredAntigravityAccount] {
+        let livePayload = readLivePayload()
+        let liveValidEmail: String? = livePayload.flatMap { validatePayload($0) == nil ? $0.email : nil }
+        let (names, _) = CodexAccounts.displayNames()
+        var out: [DiscoveredAntigravityAccount] = []
+        var seenEmails = Set<String>()
+        for a in profiles.store.antigravityAccounts {
+            let e = a.email.lowercased()
+            seenEmails.insert(e)
+            let err = storedPayloadError(for: a)
+            let hasCred = (err == nil) && (readStoredPayload(for: a) != nil)
+            let customName = names[e] ?? a.name
+            out.append(DiscoveredAntigravityAccount(
+                saved: a,
+                email: e,
+                displayName: customName.isEmpty ? defaultDisplayName(for: e) : customName,
+                planName: a.planName,
+                isActive: liveValidEmail == e,
+                hasStoredCredential: hasCred,
+                poisonedReason: err
+            ))
+        }
+        if let liveValidEmail, !seenEmails.contains(liveValidEmail) {
+            let customName = names[liveValidEmail] ?? defaultDisplayName(for: liveValidEmail)
+            out.append(DiscoveredAntigravityAccount(
+                saved: nil,
+                email: liveValidEmail,
+                displayName: customName,
+                planName: nil,
+                isActive: true,
+                hasStoredCredential: true,
+                poisonedReason: nil
+            ))
+        }
+        return out
+    }
+}
+
 // MARK: - Menu bar app
 
 @MainActor
@@ -2029,9 +3281,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ n: Notification) {
         _ = profiles.syncLiveCliToMatchingProfile()
+        _ = AntigravityAccounts.syncLiveToMatchingProfile(in: profiles)
         // usage/core.py (switch_timeline) parses this line: do not reword the start or "in Claude now: <uuid>".
         // Builds before November 2026 wrote it in Russian ("в Claude сейчас"); core.py accepts both forms.
-        Log.write("=== Claude Switcher started. Accounts: \(profiles.store.accounts.map { "\($0.name)=\($0.accountUuid ?? "-")\($0.needsRelogin == true ? "(needs sign-in)" : "")\(profiles.hasCliLogin($0) ? "[cli]" : "")" }.joined(separator: ", ")); in Claude now: \(profiles.currentUuid() ?? "nobody"); Claude \(Claude.running == nil ? "closed" : "open"); in CLI now: \(ClaudeCLI.currentUuid() ?? "nobody"); T3Code \(T3Code.running == nil ? "closed" : "open")")
+        let agNowUid = AntigravityAccounts.currentEmail().map(CodexAccounts.emailUuid) ?? "nobody"
+        let liveCliValidation = ClaudeCLI.liveValidation()
+        let liveCliLog: String
+        switch liveCliValidation {
+        case .valid(let u, _, _): liveCliLog = u
+        case .invalid(let reason): liveCliLog = "nobody (mismatch: \(reason))"
+        case nil: liveCliLog = "nobody"
+        }
+        let accountsLog = profiles.store.accounts.map { a -> String in
+            let cliTag: String
+            switch profiles.cliLoginStatus(a) {
+            case .valid: cliTag = "[cli]"
+            case .missing: cliTag = ""
+            case .poisoned: cliTag = "[cli-poisoned]"
+            }
+            return "\(a.name)=\(a.accountUuid ?? "-")\(a.needsRelogin == true ? "(needs sign-in)" : "")\(cliTag)"
+        }.joined(separator: ", ")
+        Log.write("=== Claude Switcher started. Accounts: \(accountsLog); in Claude now: \(profiles.currentUuid() ?? "nobody"); Claude \(Claude.running == nil ? "closed" : "open"); in CLI now: \(liveCliLog); T3Code \(T3Code.running == nil ? "closed" : "open"); Antigravity: \(agNowUid) (\(profiles.store.antigravityAccounts.count) saved)")
         watcher = ClaudeLogWatcher { [weak self] e in self?.handle(e) }
         watcher.start()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -2081,9 +3351,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         _ = profiles.syncLiveCliToMatchingProfile()
+        _ = AntigravityAccounts.syncLiveToMatchingProfile(in: profiles)
         menu.removeAllItems()
         let curUuid = profiles.currentUuid()
-        let curCliUuid = ClaudeCLI.currentUuid()
+        let liveCliValidation = ClaudeCLI.liveValidation()
+        let curCliUuid: String? = {
+            if case .valid(let u, _, _) = liveCliValidation { return u }
+            return nil
+        }()
         let current = curUuid.flatMap { profiles.account(withUuid: $0) }
 
         let header = NSMenuItem(title: L("Claude accounts", "Аккаунты Claude"), action: nil, keyEquivalent: "")
@@ -2094,19 +3369,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let empty = NSMenuItem(title: L("No saved accounts yet", "Пока нет сохранённых аккаунтов"), action: nil, keyEquivalent: "")
             empty.isEnabled = false; menu.addItem(empty)
         }
-        for (i, a) in profiles.store.accounts.enumerated() {
-            let hasCli = profiles.hasCliLogin(a)
-            let cliNote = hasCli ? "" : L(" · CLI sign-in needed", " · нужен вход CLI")
-            let title = a.name + (a.useHapp == true ? "  · VPN" : "") + (a.needsRelogin == true ? L(" — sign in again", " — нужно войти заново") : "") + cliNote
-            let item = NSMenuItem(title: title, action: #selector(pickAccount(_:)), keyEquivalent: i < 9 ? "\(i + 1)" : "")
+        let pollStatuses = UsageCollector.accountPollStatuses()
+        func isAccountUnavailable(_ a: Account) -> Bool {
+            if a.needsRelogin == true { return true }
+            if let u = a.accountUuid?.lowercased(), pollStatuses[u] == "auth_rejected" { return true }
+            return false
+        }
+        // Available accounts first, unavailable (on hold / auth_rejected / logged out) separated below.
+        let orderedAccounts = profiles.store.accounts.filter { !isAccountUnavailable($0) }
+            + profiles.store.accounts.filter { isAccountUnavailable($0) }
+        let menuFont = NSFont.menuFont(ofSize: 0)
+        for (i, a) in orderedAccounts.enumerated() {
+            let unavailable = isAccountUnavailable(a)
+            let cliStatus = profiles.cliLoginStatus(a)
+            let baseText = a.name + (a.useHapp == true ? "  · VPN" : "")
+            let statusText: String
+            let statusColor: NSColor?
+            if unavailable {
+                if case .poisoned = cliStatus {
+                    statusText = L(" · unavailable · CLI token mismatch", " · недоступен · конфликт CLI")
+                } else {
+                    statusText = L(" · unavailable (sign in again)", " · недоступен (нужен вход)")
+                }
+                statusColor = .systemRed
+            } else {
+                switch cliStatus {
+                case .valid:
+                    statusText = ""
+                    statusColor = nil
+                case .missing:
+                    statusText = L(" · CLI sign-in needed", " · нужен вход CLI")
+                    statusColor = .systemOrange
+                case .poisoned:
+                    statusText = L(" · CLI token mismatch (re-sign in)", " · конфликт токена CLI (нужен вход)")
+                    statusColor = .systemRed
+                }
+            }
+            let fullTitle = baseText + statusText
+            let item = NSMenuItem(title: fullTitle, action: #selector(pickAccount(_:)), keyEquivalent: i < 9 ? "\(i + 1)" : "")
+            if unavailable || statusColor != nil {
+                let attr = NSMutableAttributedString(
+                    string: baseText,
+                    attributes: [.font: menuFont, .foregroundColor: unavailable ? NSColor.secondaryLabelColor : NSColor.labelColor]
+                )
+                if !statusText.isEmpty, let statusColor {
+                    attr.append(NSAttributedString(
+                        string: statusText,
+                        attributes: [.font: menuFont, .foregroundColor: statusColor]
+                    ))
+                }
+                item.attributedTitle = attr
+            }
             item.target = self
             item.representedObject = a.id
             item.state = (a.id == current?.id) ? .on : .off
             item.isEnabled = !busy
             menu.addItem(item)
         }
-        if let curUuid, curCliUuid != curUuid {
-            let cliName = curCliUuid.flatMap { profiles.account(withUuid: $0)?.name } ?? ClaudeCLI.currentEmail() ?? L("not signed in", "нет входа")
+        if case .invalid = liveCliValidation {
+            let warnNote = NSMenuItem(
+                title: L("⚠ T3 Code / CLI token mismatch — re-sign in needed", "⚠ Конфликт токена T3 Code / CLI — нужен повторный вход"),
+                action: nil, keyEquivalent: ""
+            )
+            warnNote.isEnabled = false
+            menu.addItem(warnNote)
+        } else if let curUuid, curCliUuid?.caseInsensitiveCompare(curUuid) != .orderedSame {
+            let cliName = curCliUuid.flatMap { profiles.account(withUuid: $0)?.name } ?? (curCliUuid != nil ? ClaudeCLI.currentEmail() : nil) ?? L("not signed in", "нет входа")
             let syncNote = NSMenuItem(title: L("T3 Code / CLI now: \(cliName)", "В T3 Code / CLI сейчас: \(cliName)"), action: nil, keyEquivalent: "")
             syncNote.isEnabled = false
             menu.addItem(syncNote)
@@ -2129,6 +3457,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 item.isEnabled = !busy && (c.isActive || c.promoteTarget != nil)
                 menu.addItem(item)
             }
+            if CodexAccounts.identityIntegrityError(authFile: CodexAccounts.authFile) != nil {
+                let warnCodex = NSMenuItem(
+                    title: L("⚠ Codex auth.json token mismatch — re-sign in needed", "⚠ Конфликт токенов в Codex auth.json — нужен повторный вход"),
+                    action: nil, keyEquivalent: ""
+                )
+                warnCodex.isEnabled = false
+                menu.addItem(warnCodex)
+            }
+            menu.addItem(.separator())
+        }
+
+        // Antigravity accounts (shown when saved or live Antigravity login exists)
+        let agAccounts = AntigravityAccounts.discover(in: profiles)
+        if !agAccounts.isEmpty {
+            let agHeader = NSMenuItem(title: L("Antigravity accounts", "Аккаунты Antigravity"), action: nil, keyEquivalent: "")
+            agHeader.isEnabled = false
+            menu.addItem(agHeader)
+            for ag in agAccounts {
+                let errSuffix = ag.poisonedReason != nil ? L(" · token mismatch", " · конфликт токена") : ""
+                let title = ag.displayName + (ag.planName.map { "  · \($0)" } ?? "") + errSuffix
+                let item = NSMenuItem(title: title, action: #selector(pickAntigravityAccount(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = ag.key
+                item.state = ag.isActive ? .on : .off
+                item.toolTip = ag.email
+                item.isEnabled = !busy && ag.poisonedReason == nil && (ag.isActive || ag.hasStoredCredential)
+                menu.addItem(item)
+            }
+            if let liveAg = AntigravityAccounts.readLivePayload(), AntigravityAccounts.validatePayload(liveAg) != nil {
+                let warnAg = NSMenuItem(
+                    title: L("⚠ Antigravity token mismatch — re-add account", "⚠ Конфликт токена Antigravity — добавьте аккаунт заново"),
+                    action: nil, keyEquivalent: ""
+                )
+                warnAg.isEnabled = false
+                menu.addItem(warnAg)
+            }
             menu.addItem(.separator())
         }
 
@@ -2136,9 +3500,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             add(menu, L("Save current account…", "Сохранить текущий аккаунт…"), #selector(addCurrentAccountAction))
         }
         add(menu, L("Sign in to a new account…", "Войти в новый аккаунт…"), #selector(addNewAccount))
-        add(menu, L("Sign in to a new account via Happ VPN…", "Войти в новый аккаунт через VPN Happ…"), #selector(addNewAccountViaHapp)).isEnabled = !busy && Happ.installed
+        add(menu, L("Sign in to a new account via ClaudeVPN…", "Войти в новый аккаунт через ClaudeVPN…"), #selector(addNewAccountViaHapp)).isEnabled = !busy && Happ.installed
+        add(menu, L("Add Antigravity account by token…", "Добавить Antigravity по токену…"), #selector(addAntigravityByTokenAction))
 
-        if !profiles.store.accounts.isEmpty {
+        if !profiles.store.accounts.isEmpty || !profiles.store.antigravityAccounts.isEmpty {
             let manage = NSMenuItem(title: L("Manage accounts", "Управление"), action: nil, keyEquivalent: "")
             let sub = NSMenu()
             for a in profiles.store.accounts {
@@ -2151,12 +3516,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 c.target = self; c.representedObject = a.id; c.isEnabled = !busy; s.addItem(c)
                 let r = NSMenuItem(title: L("Rename…", "Переименовать…"), action: #selector(renameAccount(_:)), keyEquivalent: "")
                 r.target = self; r.representedObject = a.id; s.addItem(r)
-                let v = NSMenuItem(title: L("Connect Happ VPN", "Подключать VPN Happ"), action: #selector(toggleHapp(_:)), keyEquivalent: "")
+                let v = NSMenuItem(title: L("Connect ClaudeVPN", "Подключать ClaudeVPN"), action: #selector(toggleHapp(_:)), keyEquivalent: "")
                 v.target = self; v.representedObject = a.id; v.state = a.useHapp == true ? .on : .off
                 v.isEnabled = Happ.installed; s.addItem(v)
                 let d = NSMenuItem(title: L("Remove from list…", "Удалить из списка…"), action: #selector(deleteAccount(_:)), keyEquivalent: "")
                 d.target = self; d.representedObject = a.id; s.addItem(d)
                 m.submenu = s; sub.addItem(m)
+            }
+            if !profiles.store.antigravityAccounts.isEmpty {
+                if !profiles.store.accounts.isEmpty { sub.addItem(.separator()) }
+                let agHdr = NSMenuItem(title: "Antigravity", action: nil, keyEquivalent: "")
+                agHdr.isEnabled = false; sub.addItem(agHdr)
+                for ag in profiles.store.antigravityAccounts {
+                    let m = NSMenuItem(title: ag.name + (ag.planName.map { " · \($0)" } ?? ""), action: nil, keyEquivalent: "")
+                    m.toolTip = ag.email
+                    let s = NSMenu()
+                    let r = NSMenuItem(title: L("Rename…", "Переименовать…"), action: #selector(renameAntigravityAccount(_:)), keyEquivalent: "")
+                    r.target = self; r.representedObject = ag.id; s.addItem(r)
+                    let d = NSMenuItem(title: L("Remove from list…", "Удалить из списка…"), action: #selector(deleteAntigravityAccount(_:)), keyEquivalent: "")
+                    d.target = self; d.representedObject = ag.id; s.addItem(d)
+                    m.submenu = s; sub.addItem(m)
+                }
             }
             manage.submenu = sub; menu.addItem(manage)
         }
@@ -2238,20 +3618,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let r = await CodexAccounts.promote(arg)
         let afterIdent = CodexAccounts.identity(authFile: CodexAccounts.authFile)
+        let integrityErr = CodexAccounts.identityIntegrityError(authFile: CodexAccounts.authFile)
         let after = afterIdent?.id
         let sameEmail = target.email != nil && afterIdent?.email == target.email
-        let landed: Bool
+        let idLanded: Bool
         if let want = target.accountId {
             // by id; an auth.json that names no id counts by its e-mail only when that e-mail is unique
-            landed = after == want || (after == nil && sameEmail && emailUnique)
+            idLanded = after == want || (after == nil && sameEmail && emailUnique)
         } else {
-            landed = sameEmail && (after == nil || !otherIds.contains(after!))
+            idLanded = sameEmail && (after == nil || !otherIds.contains(after!))
         }
+        let landed = idLanded && integrityErr == nil
         func clip(_ s: String) -> String {
             let t = s.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\n", with: " ")
             return t.count > 300 ? String(t.prefix(300)) + "…" : t
         }
-        Log.write("codex switch: promote rc=\(r.exitCode)\(r.stderr.isEmpty ? "" : ", stderr: \(clip(r.stderr))"), Codex now \(after ?? (afterIdent == nil ? "nobody" : "an e-mail-only account")), landed=\(landed)")
+        Log.write("codex switch: promote rc=\(r.exitCode)\(r.stderr.isEmpty ? "" : ", stderr: \(clip(r.stderr))"), Codex now \(after ?? (afterIdent == nil ? "nobody" : "an e-mail-only account"))\(integrityErr.map { ", integrityError=\($0)" } ?? ""), landed=\(landed)")
         var t3LaunchedPid: pid_t?
         if t3WasOpen {
             // relaunched whether or not the promote worked: T3 Code was closed for this switch only
@@ -2292,10 +3674,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 t3Note = ""
             }
             alert(L("Could not switch Codex", "Не удалось переключить Codex"),
-                  (r.ok ? L("CodexBar reported success, but Codex is not signed in to “\(target.displayName)”.",
-                            "CodexBar сообщил об успехе, но в Codex не аккаунт «\(target.displayName)».")
-                        : L("CodexBar could not make “\(target.displayName)” the Codex account (exit code \(r.exitCode)).",
-                            "CodexBar не смог сделать «\(target.displayName)» аккаунтом Codex (код \(r.exitCode)).")) +
+                  (integrityErr != nil
+                        ? L("Codex auth.json failed token integrity verification (\(integrityErr!)).",
+                            "Токены в Codex auth.json не прошли проверку целостности (\(integrityErr!)).")
+                        : (r.ok ? L("CodexBar reported success, but Codex is not signed in to “\(target.displayName)”.",
+                                    "CodexBar сообщил об успехе, но в Codex не аккаунт «\(target.displayName)».")
+                                : L("CodexBar could not make “\(target.displayName)” the Codex account (exit code \(r.exitCode)).",
+                                    "CodexBar не смог сделать «\(target.displayName)» аккаунтом Codex (код \(r.exitCode))."))) +
                   "\n\n" + state +
                   (detail.isEmpty ? "" : "\n\n" + detail) +
                   t3Note)
@@ -2309,6 +3694,256 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     "В Codex теперь аккаунт «\(target.displayName)», но T3 Code не запустился после 3 попыток. Проверьте журнал (меню → «Открыть журнал»)."))
         }
         Log.write("codex switch: “\(target.displayName)” ready (T3Code \(t3WasOpen ? (t3LaunchFailed ? "relaunch failed" : "relaunched") : "kept closed"))")
+    }
+
+    @objc func pickAntigravityAccount(_ sender: NSMenuItem) {
+        guard let key = sender.representedObject as? String,
+              let ag = AntigravityAccounts.discover(in: profiles).first(where: { $0.key == key }) else { return }
+        guard !ag.isActive else { Log.write("antigravity switch: “\(ag.displayName)” is already the active Antigravity account"); return }
+        Task { await switchAntigravityTo(ag) }
+    }
+
+    /// Makes `target` the live Antigravity account (macOS Keychain `gemini` / `antigravity`).
+    /// Preserves the leaving account's live credential, refreshes the target token if expired, and
+    /// restarts Antigravity.app and T3 Code around the swap when they were running.
+    func switchAntigravityTo(_ target: DiscoveredAntigravityAccount) async {
+        guard !busy else { Log.write("antigravity switch to “\(target.displayName)” rejected: another switch is in progress"); return }
+        guard let saved = target.saved else {
+            alert(L("Cannot switch Antigravity", "Не удалось переключить Antigravity"),
+                  L("No saved credentials found for “\(target.displayName)”. Add the account again by token.",
+                    "Не найдены сохранённые данные входа для «\(target.displayName)». Добавьте аккаунт заново по токену."))
+            return
+        }
+        if let err = AntigravityAccounts.storedPayloadError(for: saved) {
+            Log.write("ERROR antigravity switch refused poisoned profile \(target.stateUuid): \(err)")
+            alert(L("Antigravity token mismatch", "Конфликт токена Antigravity"),
+                  L("Saved credentials for “\(target.displayName)” did not match this account (\(err)) and were NOT loaded. Re-add this account by token.",
+                    "Сохранённые данные для «\(target.displayName)» не совпали с этим аккаунтом (\(err)) и НЕ были загружены. Добавьте аккаунт заново по токену."))
+            return
+        }
+        guard let stored = AntigravityAccounts.readStoredPayload(for: saved) else {
+            alert(L("Cannot switch Antigravity", "Не удалось переключить Antigravity"),
+                  L("No saved credentials found for “\(target.displayName)”. Add the account again by token.",
+                    "Не найдены сохранённые данные входа для «\(target.displayName)». Добавьте аккаунт заново по токену."))
+            return
+        }
+        let beforeEmail = AntigravityAccounts.currentEmail()
+        let beforeUid = beforeEmail.map(CodexAccounts.emailUuid) ?? "nobody"
+        let agWasOpen = AntigravityApp.isRunningNow
+        let t3WasOpen = T3Code.isRunningNow
+        Log.write("antigravity switch: “\(target.displayName)” (\(target.stateUuid)), Antigravity now \(beforeUid), AntigravityApp \(agWasOpen ? "open" : "closed"), T3Code \(t3WasOpen ? "open" : "closed")")
+
+        busy = true; defer { busy = false }
+        if t3WasOpen {
+            guard confirmBusyT3RestartIfNeeded() else { return }
+        }
+
+        // Preserve leaving account BEFORE quitting apps or modifying Keychain: abort if saving fails so the leaving login cannot be lost.
+        if beforeEmail != nil {
+            do {
+                _ = try AntigravityAccounts.saveCurrent(in: profiles)
+            } catch {
+                Log.write("ERROR antigravity switch aborted: could not preserve leaving account \(beforeUid): \(error.localizedDescription)")
+                alert(L("Could not save current Antigravity account", "Не удалось сохранить текущий аккаунт Antigravity"),
+                      L("Switching was aborted so your current Antigravity login is not lost.\n\n\(error.localizedDescription)",
+                        "Переключение отменено, чтобы не потерять текущий вход Antigravity.\n\n\(error.localizedDescription)"))
+                return
+            }
+        }
+
+        // Refresh target access token if expired or expiring within 2 minutes.
+        // Abort if Google explicitly rejects the token (`invalid_grant`); allow offline fallback for transient errors.
+        var payloadToWrite = stored.jsonString
+        var refreshedPlan: String? = nil
+        let needsRefresh = !fakeClaude && (stored.expiryDate.map { $0.timeIntervalSinceNow <= 120 } ?? true)
+        if needsRefresh, let rt = stored.refreshToken, !rt.isEmpty {
+            do {
+                let ex = try await AntigravityAccounts.exchangeRefreshToken(rt)
+                guard ex.email.lowercased() == target.email.lowercased() else {
+                    Log.write("ERROR antigravity switch aborted: refreshed token email mismatch for \(target.stateUuid)")
+                    alert(L("Antigravity token mismatch", "Несоответствие токена Antigravity"),
+                          L("The stored refresh token belongs to a different account than “\(target.displayName)”.",
+                            "Сохранённый refresh token принадлежит другому аккаунту, а не «\(target.displayName)»."))
+                    return
+                }
+                payloadToWrite = ex.payloadJson
+                refreshedPlan = ex.planName
+                try? AntigravityAccounts.writeStoredPayloadJson(ex.payloadJson, for: saved)
+                if let idx = profiles.store.antigravityAccounts.firstIndex(where: { $0.id == saved.id }) {
+                    if let p = refreshedPlan { profiles.store.antigravityAccounts[idx].planName = p }
+                    profiles.store.antigravityAccounts[idx].savedAt = Date()
+                    profiles.save()
+                }
+            } catch {
+                let msg = error.localizedDescription
+                if msg.lowercased().contains("invalid_grant") {
+                    Log.write("ERROR antigravity switch aborted: token invalid_grant for \(target.stateUuid)")
+                    alert(L("Antigravity token expired or revoked", "Токен Antigravity отозван или недействителен"),
+                          L("Google rejected the token for “\(target.displayName)” (invalid_grant). Your current account was left unchanged.",
+                            "Google отклонил токен для «\(target.displayName)» (invalid_grant). Текущий аккаунт не изменён."))
+                    return
+                }
+                Log.write("antigravity switch: token refresh before switch failed (will use stored payload): \(msg)")
+            }
+        }
+
+        // Final pre-write validation (covers both refreshed and offline/cached payload paths).
+        guard let finalParsed = AntigravityAccounts.parsePayload(payloadToWrite),
+              AntigravityAccounts.validatePayload(finalParsed, expectedEmail: target.email) == nil else {
+            let err = AntigravityAccounts.parsePayload(payloadToWrite).flatMap {
+                AntigravityAccounts.validatePayload($0, expectedEmail: target.email)
+            } ?? "unparseable payload"
+            Log.write("ERROR antigravity switch aborted before write for \(target.stateUuid): \(err)")
+            alert(L("Antigravity token mismatch", "Конфликт токена Antigravity"),
+                  L("Refusing to write Antigravity credentials for “\(target.displayName)”: \(err).",
+                    "Отказ записать токен Antigravity для «\(target.displayName)»: \(err)."))
+            return
+        }
+
+        if agWasOpen {
+            guard await AntigravityApp.quit() else { Log.write("antigravity switch aborted: Antigravity did not quit"); return }
+        }
+        if t3WasOpen {
+            guard await T3Code.quit() else {
+                Log.write("antigravity switch aborted: T3 Code did not quit")
+                if agWasOpen { _ = await AntigravityApp.launchAndWait() }
+                return
+            }
+        }
+        await AntigravityApp.waitForCliHelpersToExit()
+
+        // Capture any token refresh performed by Antigravity / agy right as it shut down (only if still matching beforeEmail).
+        if let beforeEmail, AntigravityAccounts.currentEmail() == beforeEmail {
+            _ = AntigravityAccounts.syncLiveToMatchingProfile(in: profiles)
+        }
+        let previousLivePayloadJson = AntigravityAccounts.readLivePayload()?.jsonString
+
+        var writeError: String? = nil
+        do {
+            try AntigravityAccounts.writeLivePayloadJson(payloadToWrite)
+            AntigravityAccounts.clearDefaultProjectCache()
+        } catch {
+            writeError = error.localizedDescription
+        }
+
+        let afterPayload = AntigravityAccounts.readLivePayload()
+        let afterEmail = afterPayload?.email
+        let afterUid = afterEmail.map(CodexAccounts.emailUuid) ?? "nobody"
+        let afterValid = afterPayload.map { AntigravityAccounts.validatePayload($0, expectedEmail: target.email) == nil } ?? false
+        let landed = (writeError == nil) && afterValid && (afterEmail == target.email.lowercased())
+        Log.write("antigravity switch: live now \(afterUid), landed=\(landed)")
+
+        if !landed, let prev = previousLivePayloadJson {
+            try? AntigravityAccounts.writeLivePayloadJson(prev)
+            Log.write("antigravity switch: rolled back live Keychain to previous account after failed verification")
+        }
+
+        if landed {
+            AntigravityAccounts.appendSwitchLedger(fromEmail: beforeEmail, toEmail: target.email)
+        }
+
+        var agLaunchedPid: pid_t?
+        var t3LaunchedPid: pid_t?
+        if agWasOpen { agLaunchedPid = await AntigravityApp.launchAndWait() }
+        if t3WasOpen {
+            suppressT3LaunchPromptUntil = Date().addingTimeInterval(30)
+            t3LaunchedPid = await T3Code.launchAndWait(onConfirmedPid: { [weak self] pid in
+                self?.managedT3LaunchPids.insert(pid)
+            })
+        }
+        let agLaunchFailed = agWasOpen && !fakeClaude && agLaunchedPid == nil
+        let t3LaunchFailed = t3WasOpen && !fakeClaude && t3LaunchedPid == nil
+
+        guard landed else {
+            Log.write("ERROR antigravity switch to “\(target.displayName)” failed: \(writeError ?? "live account mismatch")")
+            alert(L("Could not switch Antigravity", "Не удалось переключить Antigravity"),
+                  writeError ?? L("Keychain does not show “\(target.displayName)” after writing.",
+                                  "После записи в связке ключей не оказался аккаунт «\(target.displayName)»."))
+            return
+        }
+
+        UsageCollector.triggerAfterSwitch(uuid: target.stateUuid, label: target.displayName, provider: "antigravity")
+        if t3LaunchFailed || agLaunchFailed {
+            let failedApps = [agLaunchFailed ? "Antigravity" : nil, t3LaunchFailed ? "T3 Code" : nil].compactMap { $0 }.joined(separator: " / ")
+            alert(L("Antigravity switched, but \(failedApps) did not reopen", "Antigravity переключён, но \(failedApps) не открылся"),
+                  L("Antigravity is now signed in to “\(target.displayName)”, but \(failedApps) did not start automatically.",
+                    "В Antigravity теперь аккаунт «\(target.displayName)», но \(failedApps) не запустился автоматически."))
+        }
+        Log.write("antigravity switch: “\(target.displayName)” ready (AntigravityApp \(agWasOpen ? (agLaunchFailed ? "relaunch failed" : "relaunched") : "kept closed"), T3Code \(t3WasOpen ? (t3LaunchFailed ? "relaunch failed" : "relaunched") : "kept closed"))")
+    }
+
+    @objc func addAntigravityByTokenAction() {
+        guard !busy else { return }
+        guard let (token, name) = askAntigravityToken() else { return }
+        Task {
+            guard !busy else { return }
+            busy = true; defer { busy = false }
+            do {
+                // Auto-save currently active live account first so switching back is always one click away.
+                if AntigravityAccounts.currentEmail() != nil {
+                    _ = try? AntigravityAccounts.saveCurrent(in: profiles)
+                }
+                let (saved, hasAicode) = try await AntigravityAccounts.addByRefreshToken(token, name: name, in: profiles)
+                Log.write("antigravity: added “\(saved.name)” (\(CodexAccounts.emailUuid(saved.email)), plan=\(saved.planName ?? "-"), aicode=\(hasAicode))")
+                let warn = hasAicode ? "" : L("\n\nWarning: Google did not return the aicode scope; Antigravity 2.35+ may sign out.",
+                                              "\n\nВнимание: у токена нет скоупа aicode; свежий Antigravity 2.35+ может разлогиниваться.")
+                alert(L("Antigravity account added", "Аккаунт Antigravity добавлен"),
+                      L("Saved “\(saved.name)” (\(saved.email)\(saved.planName.map { " · \($0)" } ?? "")). Select it in the menu to switch.\(warn)",
+                        "Сохранён «\(saved.name)» (\(saved.email)\(saved.planName.map { " · \($0)" } ?? "")). Выберите его в меню для переключения.\(warn)"))
+            } catch {
+                Log.write("ERROR antigravity add token: \(error.localizedDescription)")
+                alert(L("Could not add Antigravity account", "Не удалось добавить аккаунт Antigravity"), error.localizedDescription)
+            }
+        }
+    }
+
+    @objc func renameAntigravityAccount(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String,
+              let idx = profiles.store.antigravityAccounts.firstIndex(where: { $0.id == id }) else { return }
+        let cur = profiles.store.antigravityAccounts[idx]
+        guard let newName = ask(L("Rename Antigravity account", "Переименовать аккаунт Antigravity"),
+                                L("New display name for \(cur.email):", "Новое название для \(cur.email):"),
+                                defaultValue: cur.name) else { return }
+        profiles.store.antigravityAccounts[idx].name = newName
+        profiles.save()
+        Log.write("antigravity: renamed \(CodexAccounts.emailUuid(cur.email)) -> “\(newName)”")
+    }
+
+    @objc func deleteAntigravityAccount(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String,
+              let idx = profiles.store.antigravityAccounts.firstIndex(where: { $0.id == id }) else { return }
+        let cur = profiles.store.antigravityAccounts[idx]
+        guard confirm(L("Remove “\(cur.name)”?", "Удалить «\(cur.name)»?"),
+                      L("The saved Antigravity token for \(cur.email) will be removed from Claude Switcher. The currently active Keychain login is not deleted.",
+                        "Сохранённый токен Antigravity для \(cur.email) будет удалён из Claude Switcher. Текущий активный вход в связке ключей не удаляется."),
+                      ok: L("Remove", "Удалить")) else { return }
+        AntigravityAccounts.deleteStoredPayload(for: cur)
+        profiles.store.antigravityAccounts.remove(at: idx)
+        profiles.save()
+        Log.write("antigravity: removed “\(cur.name)” (\(CodexAccounts.emailUuid(cur.email)))")
+    }
+
+    func askAntigravityToken() -> (token: String, name: String?)? {
+        let a = NSAlert()
+        a.messageText = L("Add Antigravity account by refresh token", "Добавить Antigravity по refresh token")
+        a.informativeText = L("Paste a Google OAuth refresh token (starts with 1//…). It is verified directly with oauth2.googleapis.com and stored in macOS Keychain.",
+                              "Вставьте Google OAuth refresh token (начинается с 1//…). Он проверяется напрямую через oauth2.googleapis.com и хранится в связке ключей macOS.")
+        let tokenField = NSSecureTextField(frame: NSRect(x: 0, y: 34, width: 340, height: 24))
+        tokenField.placeholderString = "1//0..."
+        let nameField = NSTextField(frame: NSRect(x: 0, y: 0, width: 340, height: 24))
+        nameField.placeholderString = L("Display name (optional, e.g. Ultra #2)", "Название (необязательно, например Ultra #2)")
+        let v = NSView(frame: NSRect(x: 0, y: 0, width: 340, height: 64))
+        v.addSubview(tokenField); v.addSubview(nameField)
+        a.accessoryView = v
+        a.addButton(withTitle: L("Verify & Save", "Проверить и сохранить"))
+        a.addButton(withTitle: L("Cancel", "Отмена"))
+        a.window.initialFirstResponder = tokenField
+        NSApp.activate(ignoringOtherApps: true)
+        guard a.runModal() == .alertFirstButtonReturn else { return nil }
+        let token = tokenField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !token.isEmpty else { return nil }
+        let name = nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (token, name.isEmpty ? nil : name)
     }
 
     @objc func addCurrentAccountAction() { addCurrentAccount() }
@@ -2389,17 +4024,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Task {
             guard !busy else { return }
             guard confirmBusyT3RestartIfNeeded() else { return }
-            Log.write("new account sign-in\(viaHapp ? " via Happ VPN" : ""): starting")
+            Log.write("new account sign-in\(viaHapp ? " via ClaudeVPN" : ""): starting")
             busy = true; defer { busy = false }
             autosaveWork?.cancel()
             let leaving = profiles.currentUuid().flatMap { profiles.account(withUuid: $0) } ?? profiles.active
             let claudeWasOpen = Claude.running != nil
-            let t3WasOpen = T3Code.running != nil
+            let t3WasOpen = T3Code.isRunningNow
             if claudeWasOpen { guard await Claude.quit() else { return } }
             if t3WasOpen { guard await T3Code.quit() else { if claudeWasOpen { Claude.launch() }; return } }
+            // Snapshot current Desktop & validated CLI login BEFORE changing VPN or clearing auth.
+            do {
+                try profiles.initialBackupIfNeeded()
+                profiles.cliBackupIfNeeded()
+                try saveCurrentBeforeLeaving()
+                _ = profiles.syncLiveCliToMatchingProfile()
+            } catch {
+                Log.write("ERROR saving before new account sign-in: \(error.localizedDescription)")
+                alert(L("Error", "Ошибка"), error.localizedDescription)
+                if claudeWasOpen { Claude.launch() }
+                if t3WasOpen { T3Code.launch() }
+                return
+            }
             if viaHapp {
                 guard await Happ.connect() else {
-                    alert(L("Happ did not connect", "Happ не подключился"),
+                    alert(L("ClaudeVPN did not connect", "ClaudeVPN не подключился"),
                           L("Signing in to a new account was cancelled so that you do not sign in without the VPN. Details are in the log.",
                             "Вход в новый аккаунт отменён, чтобы не входить без VPN. Подробности в журнале."))
                     if leaving?.useHapp != true {
@@ -2410,25 +4058,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             } else if Happ.app != nil || Happ.isConnected() {
                 guard await Happ.shutdown() else {
-                    alert(L("Happ did not quit", "Happ не закрылся"),
-                          L("Signing in to a new account was stopped so that the account is not tied to the VPN IP. Quit Happ manually.",
-                            "Вход в новый аккаунт остановлен, чтобы он не был связан с IP VPN. Закройте Happ вручную."))
+                    alert(L("ClaudeVPN did not disconnect", "ClaudeVPN не отключился"),
+                          L("Signing in to a new account was stopped so that the account is not tied to the VPN IP. Disconnect ClaudeVPN manually.",
+                            "Вход в новый аккаунт остановлен, чтобы он не был связан с IP VPN. Отключите ClaudeVPN вручную."))
                     return
                 }
             }
             do {
-                try profiles.initialBackupIfNeeded()
-                profiles.cliBackupIfNeeded()
-                try saveCurrentBeforeLeaving()
-                _ = profiles.syncLiveCliToMatchingProfile()
                 try profiles.restore(nil)
-                _ = try ClaudeCLI.restore(account: nil, profileDir: nil)
+                _ = try ClaudeCLI.restoreDetailed(account: nil, profileDir: nil)
                 profiles.store.activeId = nil; profiles.save()
             } catch {
                 Log.write("ERROR signing in to a new account: \(error.localizedDescription)")
                 alert(L("Error", "Ошибка"), error.localizedDescription)
-                if claudeWasOpen { Claude.launch() }
-                if t3WasOpen { T3Code.launch() }
+                if (leaving?.useHapp == true) == viaHapp {
+                    if claudeWasOpen { Claude.launch() }
+                    if t3WasOpen { T3Code.launch() }
+                }
                 return
             }
             suppressLaunchPromptUntil = Date().addingTimeInterval(20)
@@ -2450,22 +4096,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @discardableResult
-    func switchTo(_ target: Account, forceLaunchClaude: Bool = false) async -> Bool {
+    func switchTo(
+        _ target: Account,
+        forceLaunchClaude: Bool = false,
+        offerCliLogin: Bool = true,
+        relaunchT3AfterSwitch: Bool = true
+    ) async -> Bool {
         guard !busy else { Log.write("switch to “\(target.name)” rejected: another one is in progress"); return false }
         _ = profiles.syncLiveCliToMatchingProfile()
         let curUuid = profiles.currentUuid()
-        let curCliUuid = ClaudeCLI.currentUuid()
-        let desktopMatches = (curUuid != nil && curUuid == target.accountUuid)
-        let cliMatches = (curCliUuid != nil && curCliUuid == target.accountUuid)
+        let curCliUuid = ClaudeCLI.verifiedCurrentUuid()
+        let liveCliValidation = ClaudeCLI.liveValidation()
+        let desktopMatches = (curUuid != nil && target.accountUuid.map { curUuid!.caseInsensitiveCompare($0) == .orderedSame } == true)
+        let cliMatches = (curCliUuid != nil && target.accountUuid.map { curCliUuid!.caseInsensitiveCompare($0) == .orderedSame } == true)
         let claudeWasOpen = Claude.running != nil
         let t3WasOpen = T3Code.isRunningNow
-        Log.write("switch: “\(target.name)” (\(target.accountUuid ?? "-")), in Claude now \(curUuid ?? "nobody"), in CLI now \(curCliUuid ?? "nobody"), Claude \(claudeWasOpen ? "open" : "closed"), T3Code \(t3WasOpen ? "open" : "closed")")
-        // Taken before the first await: while Happ's service is being checked the main actor is free,
+        let cliStateNote: String
+        switch liveCliValidation {
+        case .valid(let u, _, _): cliStateNote = u
+        case .invalid(let reason): cliStateNote = "MISMATCH(\(reason))"
+        case nil: cliStateNote = "nobody"
+        }
+        Log.write("switch: “\(target.name)” (\(target.accountUuid ?? "-")), in Claude now \(curUuid ?? "nobody"), in CLI now \(cliStateNote), Claude \(claudeWasOpen ? "open" : "closed"), T3Code \(t3WasOpen ? "open" : "closed")")
+        // Taken before the first await: while VPN service is being checked the main actor is free,
         // and a second switch (or an autosave) must not start in that gap.
         busy = true; defer { busy = false }
         await Happ.ensureService()
         let dead = target.needsRelogin == true
         let needVPN = target.useHapp == true
+        let hasAnyVpnAccount = profiles.store.accounts.contains { $0.useHapp == true }
         let relaunchApps = { [weak self] (launchClaude: Bool, launchT3: Bool) in
             guard let self else { return }
             if launchClaude {
@@ -2478,10 +4137,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
 
-        if desktopMatches && cliMatches {
+        if desktopMatches && cliMatches && !dead {
             if needVPN, !Happ.isConnected() {
-                Log.write("switch: this is the current account, but Happ is not connected; reconnecting")
-                guard confirmBusyT3RestartIfNeeded() else { return false }
+                Log.write("switch: this is the current account, but ClaudeVPN is not connected; reconnecting")
+                if t3WasOpen { guard confirmBusyT3RestartIfNeeded() else { return false } }
                 async let directIPTask = Happ.publicIP()
                 async let qClaude = claudeWasOpen ? Claude.quit() : true
                 async let qT3 = t3WasOpen ? T3Code.quit() : true
@@ -2491,12 +4150,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     return false
                 }
                 guard await Happ.connect(prefetchedDirectIP: preDirect) else {
-                    alert(L("Happ did not connect", "Happ не подключился"),
-                          L("Apps were not reopened so that you do not sign in to “\(target.name)” without the VPN. Connect Happ manually and choose the account again. Details are in the log.",
-                            "Приложения не открыты, чтобы не входить в «\(target.name)» без VPN. Подключите Happ вручную и выберите аккаунт ещё раз. Подробности в журнале."))
+                    alert(L("ClaudeVPN did not connect", "ClaudeVPN не подключился"),
+                          L("Apps were not reopened so that you do not sign in to “\(target.name)” without the VPN. Connect ClaudeVPN manually and choose the account again. Details are in the log.",
+                            "Приложения не открыты, чтобы не входить в «\(target.name)» без VPN. Подключите ClaudeVPN вручную и выберите аккаунт ещё раз. Подробности в журнале."))
                     return false
                 }
-                relaunchApps(claudeWasOpen || forceLaunchClaude, t3WasOpen)
+                relaunchApps(claudeWasOpen || forceLaunchClaude, t3WasOpen && relaunchT3AfterSwitch)
+                UsageCollector.triggerAfterSwitch(account: target)
+                return true
+            }
+            if !needVPN, Happ.isConnected(), hasAnyVpnAccount {
+                Log.write("switch: this is the current direct account, but ClaudeVPN is still connected; disconnecting")
+                if t3WasOpen { guard confirmBusyT3RestartIfNeeded() else { return false } }
+                async let qClaude = claudeWasOpen ? Claude.quit() : true
+                async let qT3 = t3WasOpen ? T3Code.quit() : true
+                let (cOk, tOk) = await (qClaude, qT3)
+                guard cOk && tOk else {
+                    if claudeWasOpen && cOk && !tOk { relaunchApps(true, false) }
+                    return false
+                }
+                guard await Happ.shutdown() else {
+                    alert(L("ClaudeVPN did not disconnect", "ClaudeVPN не отключился"),
+                          L("Apps were not reopened so that “\(target.name)” does not use the VPN IP. Disconnect ClaudeVPN manually and choose the account again.",
+                            "Приложения не открыты, чтобы «\(target.name)» не использовал IP VPN. Отключите ClaudeVPN вручную и выберите аккаунт ещё раз."))
+                    return false
+                }
+                relaunchApps(claudeWasOpen || forceLaunchClaude, t3WasOpen && relaunchT3AfterSwitch)
                 UsageCollector.triggerAfterSwitch(account: target)
                 return true
             }
@@ -2532,47 +4211,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if claudeWasOpen { relaunchApps(true, false) }
             return false
         }
-        let leaving = curUuid.flatMap { profiles.account(withUuid: $0) } ?? profiles.active
-        let leavingCli = curCliUuid.flatMap { profiles.account(withUuid: $0) }
-        let leavingNeedsVPN = (leaving?.useHapp == true) || (leavingCli?.useHapp == true)
-        if needVPN {
-            guard Happ.installed else {
-                Log.write("ERROR: Happ is not installed")
-                alert(L("Happ not found", "Happ не найден"),
-                      L("“\(target.name)” needs the Happ VPN, but the app is not in /Applications.",
-                        "Для «\(target.name)» нужен VPN Happ, но приложения нет в /Applications."))
-                if !leavingNeedsVPN { relaunchApps(claudeWasOpen, t3WasOpen) }
-                return false
-            }
-            guard await Happ.connect(prefetchedDirectIP: prefetchedDirectIP) else {
-                alert(L("Happ did not connect", "Happ не подключился"),
-                      L("Switching to “\(target.name)” was cancelled so that you do not sign in without the VPN. Details are in the log (menu → “Open log”).",
-                        "Переключение на «\(target.name)» отменено, чтобы не входить без VPN. Подробности в журнале (меню → «Открыть журнал»)."))
-                if !leavingNeedsVPN { relaunchApps(claudeWasOpen, t3WasOpen) }
-                return false
-            }
-        } else if leavingNeedsVPN || (Happ.app != nil && profiles.store.accounts.contains { $0.useHapp == true }) {
-            // Leaving a VPN account (or Happ stayed open after one): quit Happ and make sure the IP is direct again.
-            guard await Happ.shutdown() else {
-                alert(L("Happ did not quit", "Happ не закрылся"),
-                      L("Switching to “\(target.name)” was stopped so that this account does not sign in from the VPN IP. Quit Happ manually and choose the account again.",
-                        "Переключение на «\(target.name)» остановлено, чтобы этот аккаунт не зашёл с IP VPN. Закройте Happ вручную и выберите аккаунт ещё раз."))
-                return false
-            }
-        }
-        Log.write("switch: apps closed (Claude \(Claude.running == nil ? "ok" : "NO!"), T3Code \(T3Code.running == nil ? "ok" : "NO!")), network ready, putting “\(target.name)” in place")
-        var restoreStarted = false
-        var cliRestored = false
+
+        // Preserve leaving account (Desktop + validated CLI) AFTER apps quit and BEFORE changing VPN / restoring target.
         do {
             try profiles.initialBackupIfNeeded()
             profiles.cliBackupIfNeeded()
             try saveCurrentBeforeLeaving()
             _ = profiles.syncLiveCliToMatchingProfile()
+        } catch {
+            Log.write("ERROR saving current account before switch: \(error.localizedDescription)")
+            alert(L("Could not save current account", "Не удалось сохранить текущий аккаунт"),
+                  error.localizedDescription)
+            relaunchApps(claudeWasOpen, t3WasOpen)
+            updateTooltip()
+            return false
+        }
+
+        let leaving = curUuid.flatMap { profiles.account(withUuid: $0) } ?? profiles.active
+        let leavingCli = curCliUuid.flatMap { profiles.account(withUuid: $0) }
+        let liveOAuthAccount = ClaudeCLI.liveOAuthAccountUuid().flatMap { profiles.account(withUuid: $0) }
+        let leavingNeedsVPN = (leaving?.useHapp == true) || (leavingCli?.useHapp == true) || (liveOAuthAccount?.useHapp == true)
+        if needVPN {
+            guard Happ.installed else {
+                Log.write("ERROR: ClaudeVPN is not installed")
+                alert(L("ClaudeVPN not found", "ClaudeVPN не найден"),
+                      L("“\(target.name)” needs ClaudeVPN, but /usr/local/libexec/claude-vpn/ctl is missing.",
+                        "Для «\(target.name)» нужен ClaudeVPN, но /usr/local/libexec/claude-vpn/ctl не найден."))
+                if !leavingNeedsVPN { relaunchApps(claudeWasOpen, t3WasOpen) }
+                return false
+            }
+            guard await Happ.connect(prefetchedDirectIP: prefetchedDirectIP) else {
+                alert(L("ClaudeVPN did not connect", "ClaudeVPN не подключился"),
+                      L("Switching to “\(target.name)” was cancelled so that you do not sign in without the VPN. Details are in the log (menu → “Open log”).",
+                        "Переключение на «\(target.name)» отменено, чтобы не входить без VPN. Подробности в журнале (меню → «Открыть журнал»)."))
+                if !leavingNeedsVPN { relaunchApps(claudeWasOpen, t3WasOpen) }
+                return false
+            }
+        } else if leavingNeedsVPN || ((Happ.app != nil || Happ.isConnected()) && hasAnyVpnAccount) {
+            // Leaving a VPN account (or ClaudeVPN stayed connected): disconnect and make sure the IP is direct again.
+            guard await Happ.shutdown() else {
+                alert(L("ClaudeVPN did not disconnect", "ClaudeVPN не отключился"),
+                      L("Switching to “\(target.name)” was stopped so that this account does not sign in from the VPN IP. Disconnect ClaudeVPN manually and choose the account again.",
+                        "Переключение на «\(target.name)» остановлено, чтобы этот аккаунт не зашёл с IP VPN. Отключите ClaudeVPN вручную и выберите аккаунт ещё раз."))
+                return false
+            }
+        }
+        Log.write("switch: apps closed (Claude \(Claude.running == nil ? "ok" : "NO!"), T3Code \(T3Code.running == nil ? "ok" : "NO!")), network ready, putting “\(target.name)” in place")
+        var restoreStarted = false
+        var cliRestoreResult: ClaudeCLI.RestoreResult = .clearedMissing
+        do {
             restoreStarted = true
             if !desktopMatches || dead {
                 try profiles.restore(dead ? nil : target)
             }
-            cliRestored = try ClaudeCLI.restore(account: dead ? nil : target, profileDir: dead ? nil : profiles.profileDir(target))
+            cliRestoreResult = try ClaudeCLI.restoreDetailed(account: dead ? nil : target, profileDir: dead ? nil : profiles.profileDir(target))
             profiles.store.activeId = target.id; profiles.save()
         } catch {
             Log.write("ERROR switching: \(error.localizedDescription)")
@@ -2581,7 +4273,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if restoreStarted {
                 do {
                     if !desktopMatches { try profiles.restore(leaving) }
-                    _ = try ClaudeCLI.restore(account: leavingCli, profileDir: leavingCli.map { profiles.profileDir($0) })
+                    _ = try ClaudeCLI.restoreDetailed(account: leavingCli, profileDir: leavingCli.map { profiles.profileDir($0) })
                     rolledBack = true
                     Log.write("switch: the files of “\(leaving?.name ?? "empty login")” are back in place")
                 } catch let rollbackError {
@@ -2614,32 +4306,75 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         relaunchApps(shouldLaunchClaude, false)
         updateTooltip()
 
-        // If the target has no saved CLI login yet, offer a one-time `claude auth login` right now (VPN is already set up).
-        if !cliRestored && !fakeClaude && !dead && (t3WasOpen || !claudeWasOpen) {
-            let a = NSAlert()
-            a.messageText = L("One-time CLI sign-in needed for “\(target.name)”",
-                              "Нужен разовый вход в CLI / T3 Code для «\(target.name)»")
-            a.informativeText = L(
-                "Account switched, but Claude Code CLI (used by T3 Code) does not have a saved sign-in for “\(target.name)” yet.\n\nClick “Sign in now” to open browser sign-in\(needVPN ? " (through Happ VPN)" : ""). After you finish, the switcher saves it automatically and won't ask again.",
-                "Аккаунт переключён, но для «\(target.name)» ещё не сохранён вход Claude Code CLI (который использует T3 Code).\n\nНажмите «Войти сейчас» — откроется браузер для входа\(needVPN ? " (уже через VPN Happ)" : ""). После входа переключатель сам сохранит токен и больше спрашивать не будет."
+        switch cliRestoreResult {
+        case .clearedPoisoned(let reason):
+            let title = L("CLI token mismatch for “\(target.name)”",
+                          "Конфликт CLI-токена для «\(target.name)»")
+            let body = L(
+                "The saved Claude Code CLI token for “\(target.name)” did not match this account and was NOT loaded (live CLI sign-in was safely cleared).\n\nReason: \(reason)\n\nClick “Sign in now” to open a clean browser sign-in\(needVPN ? " (through ClaudeVPN)" : "").",
+                "Сохранённый токен Claude Code CLI для «\(target.name)» не совпал с этим аккаунтом и НЕ был загружен (активный CLI-вход безопасно очищен).\n\nПричина: \(reason)\n\nНажмите «Войти сейчас» — откроется браузер для чистого входа\(needVPN ? " (через ClaudeVPN)" : "")."
             )
-            a.addButton(withTitle: L("Sign in now", "Войти сейчас"))
-            a.addButton(withTitle: L("Later", "Позже"))
-            NSApp.activate(ignoringOtherApps: true)
-            if a.runModal() == .alertFirstButtonReturn {
-                await performCliLogin(for: target, relaunchT3: t3WasOpen)
-                UsageCollector.triggerAfterSwitch(account: target)
-                return true
+            if fakeClaude {
+                alert(title, body)
+            } else if offerCliLogin && !dead {
+                let a = NSAlert()
+                a.messageText = title
+                a.informativeText = body
+                a.addButton(withTitle: L("Sign in now", "Войти сейчас"))
+                a.addButton(withTitle: L("Later", "Позже"))
+                NSApp.activate(ignoringOtherApps: true)
+                if a.runModal() == .alertFirstButtonReturn {
+                    _ = await performCliLogin(for: target, relaunchT3: t3WasOpen && relaunchT3AfterSwitch)
+                    UsageCollector.triggerAfterSwitch(account: target)
+                    return true
+                }
             }
+        case .clearedMissing:
+            // If the target has no saved CLI login yet, offer a one-time `claude auth login` right now (VPN is already set up).
+            if offerCliLogin && !fakeClaude && !dead && (t3WasOpen || !claudeWasOpen) {
+                let a = NSAlert()
+                a.messageText = L("One-time CLI sign-in needed for “\(target.name)”",
+                                  "Нужен разовый вход в CLI / T3 Code для «\(target.name)»")
+                a.informativeText = L(
+                    "Account switched, but Claude Code CLI (used by T3 Code) does not have a saved sign-in for “\(target.name)” yet.\n\nClick “Sign in now” to open browser sign-in\(needVPN ? " (through ClaudeVPN)" : ""). After you finish, the switcher saves it automatically and won't ask again.",
+                    "Аккаунт переключён, но для «\(target.name)» ещё не сохранён вход Claude Code CLI (который использует T3 Code).\n\nНажмите «Войти сейчас» — откроется браузер для входа\(needVPN ? " (уже через ClaudeVPN)" : ""). После входа переключатель сам сохранит токен и больше спрашивать не будет."
+                )
+                a.addButton(withTitle: L("Sign in now", "Войти сейчас"))
+                a.addButton(withTitle: L("Later", "Позже"))
+                NSApp.activate(ignoringOtherApps: true)
+                if a.runModal() == .alertFirstButtonReturn {
+                    _ = await performCliLogin(for: target, relaunchT3: t3WasOpen && relaunchT3AfterSwitch)
+                    UsageCollector.triggerAfterSwitch(account: target)
+                    return true
+                }
+            }
+        case .restored:
+            break
         }
-        if t3WasOpen { relaunchApps(false, true) }
+        let willLaunchT3 = t3WasOpen && relaunchT3AfterSwitch
+        if willLaunchT3 { relaunchApps(false, true) }
         UsageCollector.triggerAfterSwitch(account: target)
-        Log.write("switch: “\(target.name)” ready (Claude \(shouldLaunchClaude ? "launched" : "kept closed"), T3Code \(t3WasOpen ? "launched" : "kept closed"), CLI \(cliRestored ? "restored" : "cleared"))")
+        let cliOutcome: String
+        switch cliRestoreResult {
+        case .restored: cliOutcome = "restored"
+        case .clearedMissing: cliOutcome = "cleared"
+        case .clearedPoisoned: cliOutcome = "cleared (poisoned token rejected)"
+        }
+        Log.write("switch: “\(target.name)” ready (Claude \(shouldLaunchClaude ? "launched" : "kept closed"), T3Code \(willLaunchT3 ? "launched" : "kept closed"), CLI \(cliOutcome))")
         return true
     }
 
-    func performCliLogin(for target: Account, relaunchT3: Bool) async {
-        if !ClaudeCLI.launchTerminalLogin(for: target, relaunchT3: relaunchT3) {
+    @discardableResult
+    func performCliLogin(for target: Account, relaunchT3: Bool) async -> Bool {
+        // Guarantee VPN matches the target account BEFORE launching `claude auth login` in Terminal.
+        let vpn = await Happ.ensureForAccount(target)
+        guard vpn.ok else {
+            alert(vpn.errorTitle ?? L("ClaudeVPN error", "Ошибка ClaudeVPN"),
+                  vpn.errorMessage ?? L("VPN state does not match “\(target.name)”. CLI sign-in cancelled.",
+                                        "Состояние VPN не соответствует «\(target.name)». Вход в CLI отменён."))
+            return false
+        }
+        if !ClaudeCLI.launchTerminalLogin(for: target, profileDir: profiles.profileDir(target), relaunchT3: relaunchT3) {
             alert(L("Could not open Terminal", "Не удалось открыть Терминал"),
                   L("Run `claude auth login --claudeai` in Terminal manually.", "Выполните `claude auth login --claudeai` в Терминале вручную."))
             if relaunchT3 {
@@ -2648,30 +4383,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self?.managedT3LaunchPids.insert(pid)
                 })
             }
+            updateTooltip()
+            return false
         }
         updateTooltip()
+        return true
+    }
+
+    @discardableResult
+    func signInCli(for a: Account) async -> Bool {
+        guard !busy else { return false }
+        let curUuid = profiles.currentUuid()
+        let needVPN = a.useHapp == true
+        let hasAnyVpnAccount = profiles.store.accounts.contains { $0.useHapp == true }
+        let t3WasOpen = T3Code.isRunningNow
+        let desktopMatches = (curUuid != nil && a.accountUuid.map { curUuid!.caseInsensitiveCompare($0) == .orderedSame } == true)
+        let vpnMismatch = (needVPN && !Happ.isConnected()) || (!needVPN && Happ.isConnected() && hasAnyVpnAccount)
+        if !desktopMatches || vpnMismatch {
+            // Switch first (without opening an extra prompt or relaunching T3) so Desktop profile and ClaudeVPN
+            // match the target account before browser login.
+            guard await switchTo(a, offerCliLogin: false, relaunchT3AfterSwitch: false) else { return false }
+        }
+        guard !busy else { return false }
+        if T3Code.isRunningNow {
+            guard confirmBusyT3RestartIfNeeded() else { return false }
+        }
+        busy = true; defer { busy = false }
+        if T3Code.isRunningNow {
+            guard await T3Code.quit() else { return false }
+        }
+        return await performCliLogin(for: a, relaunchT3: t3WasOpen)
     }
 
     @objc func signInCliForAccount(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String,
               let a = profiles.store.accounts.first(where: { $0.id == id }) else { return }
-        Task {
-            guard !busy else { return }
-            let curUuid = profiles.currentUuid()
-            let needVPN = a.useHapp == true
-            if curUuid != a.accountUuid || (needVPN && !Happ.isConnected()) || (!needVPN && Happ.isConnected()) {
-                // Switch first so VPN state matches the target account before browser login.
-                guard await switchTo(a) else { return }
-                // If switchTo already prompted & logged in, we're done.
-                if profiles.hasCliLogin(a) && ClaudeCLI.currentUuid() == a.accountUuid { return }
-            }
-            guard !busy else { return }
-            let t3WasOpen = T3Code.isRunningNow
-            if t3WasOpen { guard confirmBusyT3RestartIfNeeded() else { return } }
-            busy = true; defer { busy = false }
-            if t3WasOpen { guard await T3Code.quit() else { return } }
-            await performCliLogin(for: a, relaunchT3: t3WasOpen)
-        }
+        Task { _ = await signInCli(for: a) }
     }
 
     @objc func toggleHapp(_ sender: NSMenuItem) {
@@ -2821,9 +4568,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard T3Code.isMainProcess(app) else { return }
             if managedT3LaunchPids.remove(app.processIdentifier) != nil { return }
             guard !busy, Date() > suppressT3LaunchPromptUntil else { return }
-            let cliAcc = ClaudeCLI.currentUuid().flatMap { profiles.account(withUuid: $0) }
+            let cliAcc = ClaudeCLI.verifiedCurrentUuid().flatMap { profiles.account(withUuid: $0) }
+                ?? ClaudeCLI.liveOAuthAccountUuid().flatMap { profiles.account(withUuid: $0) }
+                ?? ClaudeCLI.currentUuid().flatMap { profiles.account(withUuid: $0) }
             if let cur = cliAcc, cur.useHapp == true, !Happ.isConnected() {
-                Log.write("T3 Code opened in “\(cur.name)” without the VPN: quitting, connecting Happ, reopening")
+                Log.write("T3 Code opened in “\(cur.name)” without the VPN: quitting, connecting ClaudeVPN, reopening")
                 Task { await switchTo(cur) }
             }
         }
@@ -2873,7 +4622,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let a = NSAlert(); a.messageText = title; a.informativeText = text
         let field = NSTextField(frame: NSRect(x: 0, y: 30, width: 300, height: 24))
         field.placeholderString = "name@example.com"
-        let box = NSButton(checkboxWithTitle: L("Connect Happ VPN for this account", "Подключать VPN Happ для этого аккаунта"), target: nil, action: nil)
+        let box = NSButton(checkboxWithTitle: L("Connect ClaudeVPN for this account", "Подключать ClaudeVPN для этого аккаунта"), target: nil, action: nil)
         box.frame = NSRect(x: 0, y: 0, width: 300, height: 22)
         box.state = Happ.installed && Happ.isConnected() ? .on : .off
         box.isEnabled = Happ.installed
@@ -2914,7 +4663,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 //   ClaudeSwitcher set-happ <name> on|off connect Happ VPN for this account or not
 //   ClaudeSwitcher happ-test [connect|service|shutdown|ip|state]   try the Happ steps on their own
 //   ClaudeSwitcher render-menu-icons <dir> draw every menu bar icon variant into PNGs
-//   ClaudeSwitcher selftest               switching self-test with fake accounts (uses the real Happ VPN)
+//   ClaudeSwitcher selftest               switching self-test with fake accounts (uses the real ClaudeVPN)
+//   ClaudeSwitcher cli-selftest           isolated CLI OAuth integrity, anti-poisoning, cli-save & VPN self-test
 //   ClaudeSwitcher codex-list [--json]    the Codex accounts found on this Mac (read-only, no tokens)
 //   ClaudeSwitcher codex-selftest         Codex discovery and switching on fake files and a fake CodexBarCLI
 
@@ -2949,7 +4699,7 @@ if args.count >= 3, args[1] == "render-menu-icons" {
     exit(0)
 }
 
-// Self-test of switching with the real Happ, but with fake accounts in a separate folder.
+// Self-test of switching with the real ClaudeVPN, but with fake accounts in a separate folder.
 // Run: ClaudeSwitcher selftest  (it sets CLAUDE_SWITCHER_* itself and relaunches itself)
 if args.count >= 2, args[1] == "selftest" {
     let env = ProcessInfo.processInfo.environment
@@ -2962,26 +4712,34 @@ if args.count >= 2, args[1] == "selftest" {
         e["CLAUDE_SWITCHER_STORE_DIR"] = root.appendingPathComponent("store").path
         e["CLAUDE_SWITCHER_CLI_JSON"] = root.appendingPathComponent("claude.json").path
         e["CLAUDE_SWITCHER_CLI_KEYCHAIN_FILE"] = root.appendingPathComponent("keychain.json").path
+        e["CLAUDE_SWITCHER_LOG_DIR"] = root.appendingPathComponent("logs").path
         p.environment = e
         try! p.run(); p.waitUntilExit(); exit(p.terminationStatus)
     }
     try! fm.createDirectory(at: claudeDir, withIntermediateDirectories: true)
-    let accts: [(String, String, Bool)] = [("A-no-VPN", "aaaaaaaa-0000-0000-0000-000000000001", false),
-                                           ("B-no-VPN", "bbbbbbbb-0000-0000-0000-000000000002", false),
-                                           ("C-VPN", "cccccccc-0000-0000-0000-000000000003", true)]
-    func fakeLogin(_ uuid: String, _ name: String) {
+    let accts: [(String, String, String, Bool)] = [
+        ("A-no-VPN", "aaaaaaaa-0000-0000-0000-000000000001", "11111111-0000-0000-0000-000000000001", false),
+        ("B-no-VPN", "bbbbbbbb-0000-0000-0000-000000000002", "22222222-0000-0000-0000-000000000002", false),
+        ("C-VPN",    "cccccccc-0000-0000-0000-000000000003", "33333333-0000-0000-0000-000000000003", true),
+    ]
+    func fakeLogin(_ uuid: String, _ orgUuid: String, _ name: String) {
         try! "cookies-\(uuid)".write(to: claudeDir.appendingPathComponent("Cookies"), atomically: true, encoding: .utf8)
         let cfg: [String: Any] = ["lastKnownAccountUuid": uuid, "oauth:tokenCache": "token-\(uuid)", "userThemeMode": "dark"]
         try! JSONSerialization.data(withJSONObject: cfg).write(to: configFile)
-        // Also populate fake CLI auth + shared settings + mcpOAuth to verify surgical swapping.
+        // Populate realistic Claude Code 2.1.x CLI auth (accountUuid + organizationUuid in both stores) + mcpOAuth.
         let cliCfg: [String: Any] = [
             "sharedSetting": "keep-me",
-            "oauthAccount": ["accountUuid": uuid, "emailAddress": "\(name)@example.com"],
+            "oauthAccount": ["accountUuid": uuid, "organizationUuid": orgUuid, "emailAddress": "\(name)@example.com"],
         ]
         try! ClaudeCLI.writeJson(cliCfg)
         var kc = ClaudeCLI.readLiveCredentialsDict()
         kc["mcpOAuth"] = ["serverA": ["token": "mcp-keep"]]
-        kc["claudeAiOauth"] = ["accessToken": "cli-token-\(uuid)", "refreshToken": "cli-refresh-\(uuid)"]
+        kc["claudeAiOauth"] = [
+            "accessToken": "cli-token-\(uuid)",
+            "refreshToken": "cli-refresh-\(uuid)",
+            "accountUuid": uuid,
+            "organizationUuid": orgUuid,
+        ]
         let kcData = try! JSONSerialization.data(withJSONObject: kc)
         try! ClaudeCLI.writeKeychain(service: ClaudeCLI.liveKeychainService, value: String(decoding: kcData, as: UTF8.self))
     }
@@ -2990,8 +4748,8 @@ if args.count >= 2, args[1] == "selftest" {
     print("Self-test. Folder: \(claudeDir.deletingLastPathComponent().path)")
     MainActor.assumeIsolated {
         let d = AppDelegate()
-        for (name, uuid, vpn) in accts {
-            fakeLogin(uuid, name); try! d.profiles.saveCurrent(name: name)
+        for (name, uuid, orgUuid, vpn) in accts {
+            fakeLogin(uuid, orgUuid, name); try! d.profiles.saveCurrent(name: name)
             _ = d.profiles.syncLiveCliToMatchingProfile()
             if vpn { d.profiles.store.accounts[d.profiles.store.accounts.count - 1].useHapp = true; d.profiles.save() }
         }
@@ -3001,11 +4759,12 @@ if args.count >= 2, args[1] == "selftest" {
         let order = ["C-VPN", "B-no-VPN", "C-VPN", "A-no-VPN", "B-no-VPN", "C-VPN", "A-no-VPN"]
         var done = false
         Task { @MainActor in
-            if Happ.isConnected() { print("Happ is connected before the start: quitting it to begin with an account without the VPN"); await Happ.shutdown() }
+            if Happ.isConnected() { print("ClaudeVPN is connected before the start: stopping it to begin with a direct account"); await Happ.shutdown() }
             let direct = await Happ.publicIP()
             print("Direct IP: \(direct?.ip ?? "?") (\(direct?.place ?? ""))")
             for name in order {
                 let t = d.profiles.store.accounts.first { $0.name == name }!
+                let expectedOrg = accts.first { $0.0 == name }!.2
                 print("→ switching to \(name)")
                 d.lastAlert = nil
                 await d.switchTo(t)
@@ -3016,16 +4775,18 @@ if args.count >= 2, args[1] == "selftest" {
                 check(cfg["userThemeMode"] as? String == "dark", "shared Claude settings untouched")
                 let cliJson = ClaudeCLI.readJson()
                 let cliKc = ClaudeCLI.readLiveCredentialsDict()
-                check(ClaudeCLI.currentUuid() == t.accountUuid, "CLI oauthAccount has \(name)")
-                check((cliKc["claudeAiOauth"] as? [String: Any])?["accessToken"] as? String == "cli-token-\(t.accountUuid!)", "CLI Keychain token belongs to \(name)")
+                let liveOauth = cliKc["claudeAiOauth"] as? [String: Any]
+                check(ClaudeCLI.verifiedCurrentUuid() == t.accountUuid, "CLI verified live accountUuid is \(name)")
+                check(liveOauth?["accessToken"] as? String == "cli-token-\(t.accountUuid!)", "CLI Keychain token belongs to \(name)")
+                check(liveOauth?["organizationUuid"] as? String == expectedOrg, "CLI Keychain organizationUuid belongs to \(name)")
                 check(cliJson["sharedSetting"] as? String == "keep-me", "shared ~/.claude.json keys untouched")
                 check(((cliKc["mcpOAuth"] as? [String: Any])?["serverA"] as? [String: Any])?["token"] as? String == "mcp-keep", "Keychain mcpOAuth untouched")
                 let ip = await Happ.publicIP()
                 if t.useHapp == true {
-                    check(Happ.isConnected(), "Happ connected (route via utun, xray running)")
+                    check(Happ.isConnected(), "ClaudeVPN connected (route via utun, xray + sing-box running)")
                     check(ip != nil && ip?.ip != direct?.ip, "external IP via the VPN: \(ip?.ip ?? "?") (\(ip?.place ?? ""))")
                 } else {
-                    check(Happ.app == nil, "Happ fully quit")
+                    check(Happ.app == nil, "ClaudeVPN stopped")
                     check(!Happ.isConnected(), "no tunnel")
                     check(ip != nil && ip?.ip == direct?.ip, "external IP is direct: \(ip?.ip ?? "?") (\(ip?.place ?? ""))")
                 }
@@ -3036,6 +4797,377 @@ if args.count >= 2, args[1] == "selftest" {
         while !done { RunLoop.main.run(until: Date().addingTimeInterval(0.1)) }
     }
     try? fm.removeItem(at: claudeDir.deletingLastPathComponent())
+    exit(failures == 0 ? 0 : 1)
+}
+
+// Isolated CLI OAuth integrity, anti-poisoning, cli-save & VPN ordering self-test.
+// Uses fake Keychain file, fake ~/.claude.json, mock T3Code, mock ClaudeVPN and mock Terminal launcher —
+// never touches real Keychain, real ~/.claude.json, real T3 Code, real Terminal or real ClaudeVPN.
+if args.count >= 2, args[1] == "cli-selftest" {
+    let env = ProcessInfo.processInfo.environment
+    if env["CLAUDE_SWITCHER_CLI_SELFTEST_CHILD"] != "1" {
+        let root = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("claude-switcher-cli-selftest-\(UUID().uuidString.prefix(8))")
+        let p = Process(); p.executableURL = URL(fileURLWithPath: CommandLine.arguments[0]); p.arguments = ["cli-selftest"]
+        var e = env
+        e["CLAUDE_SWITCHER_CLI_SELFTEST_CHILD"] = "1"
+        e["CLAUDE_SWITCHER_FAKE_CLAUDE"] = "1"
+        e["CLAUDE_SWITCHER_CLAUDE_DIR"] = root.appendingPathComponent("claude").path
+        e["CLAUDE_SWITCHER_STORE_DIR"] = root.appendingPathComponent("store").path
+        e["CLAUDE_SWITCHER_CLI_JSON"] = root.appendingPathComponent("claude.json").path
+        e["CLAUDE_SWITCHER_CLI_KEYCHAIN_FILE"] = root.appendingPathComponent("keychain.json").path
+        e["CLAUDE_SWITCHER_LOG_DIR"] = root.appendingPathComponent("logs").path
+        p.environment = e
+        try! p.run(); p.waitUntilExit()
+        try? fm.removeItem(at: root)
+        exit(p.terminationStatus)
+    }
+    try! fm.createDirectory(at: claudeDir, withIntermediateDirectories: true)
+    var failures = 0
+    func check(_ ok: Bool, _ what: String) { print(ok ? "  ✓" : "  ✗ FAILED:", what); if !ok { failures += 1 } }
+    print("CLI OAuth & VPN self-test. Folder: \(claudeDir.deletingLastPathComponent().path)")
+
+    let uuidA = "aaaaaaaa-0000-4000-8000-000000000001", orgA = "11111111-0000-4000-8000-000000000001", emailA = "alpha@example.com"
+    let uuidB = "bbbbbbbb-0000-4000-8000-000000000002", orgB = "22222222-0000-4000-8000-000000000002", emailB = "beta@example.com"
+    let uuidC = "cccccccc-0000-4000-8000-000000000003", orgC = "33333333-0000-4000-8000-000000000003", emailC = "gamma@example.com"
+    let uuidBanned = "dddddddd-0000-4000-8000-000000000004", orgBanned = "44444444-0000-4000-8000-000000000004"
+
+    func makeOAuth(uuid: String?, org: String?, token: String) -> [String: Any] {
+        var o: [String: Any] = ["accessToken": token, "refreshToken": "SECRET_REFRESH_\(token)"]
+        if let uuid { o["accountUuid"] = uuid }
+        if let org { o["organizationUuid"] = org }
+        return o
+    }
+    func makeAcct(uuid: String, org: String?, email: String) -> [String: Any] {
+        var a: [String: Any] = ["accountUuid": uuid, "emailAddress": email]
+        if let org { a["organizationUuid"] = org }
+        return a
+    }
+    func seedLive(desktopUuid: String, cliAcct: [String: Any]?, cliOauth: [String: Any]?) {
+        try! "cookies-\(desktopUuid)".write(to: claudeDir.appendingPathComponent("Cookies"), atomically: true, encoding: .utf8)
+        let cfg: [String: Any] = ["lastKnownAccountUuid": desktopUuid, "oauth:tokenCache": "desk-tok-\(desktopUuid)", "userThemeMode": "dark"]
+        try! JSONSerialization.data(withJSONObject: cfg).write(to: configFile)
+        var cliJson: [String: Any] = ["sharedSetting": "keep-me"]
+        if let cliAcct { cliJson["oauthAccount"] = cliAcct }
+        try! ClaudeCLI.writeJson(cliJson)
+        var kc: [String: Any] = ["mcpOAuth": ["serverA": ["token": "mcp-keep"]]]
+        if let cliOauth { kc["claudeAiOauth"] = cliOauth }
+        let kcData = try! JSONSerialization.data(withJSONObject: kc)
+        try! ClaudeCLI.writeKeychain(service: ClaudeCLI.liveKeychainService, value: String(decoding: kcData, as: UTF8.self))
+    }
+    func runSubcommand(_ subArgs: [String]) -> (Int32, String) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+        p.arguments = subArgs
+        p.environment = ProcessInfo.processInfo.environment
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        try! p.run()
+        let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        p.waitUntilExit()
+        return (p.terminationStatus, out)
+    }
+
+    // 1. Pure validation unit checks
+    check(ClaudeCLI.validate(oauth: makeOAuth(uuid: uuidA, org: orgA, token: "TOK_A"),
+                             account: makeAcct(uuid: uuidA, org: orgA, email: emailA),
+                             expectedAccountUuid: uuidA).isValid,
+          "validate: matching accountUuid + organizationUuid -> valid")
+    check(!ClaudeCLI.validate(oauth: makeOAuth(uuid: uuidBanned, org: orgBanned, token: "TOK_BANNED"),
+                              account: makeAcct(uuid: uuidA, org: orgA, email: emailA),
+                              expectedAccountUuid: uuidA).isValid,
+          "validate: mismatched oauth.accountUuid (banned token in account A) -> invalid")
+    check(!ClaudeCLI.validate(oauth: makeOAuth(uuid: uuidA, org: orgBanned, token: "TOK_BADORG"),
+                              account: makeAcct(uuid: uuidA, org: orgA, email: emailA),
+                              expectedAccountUuid: uuidA).isValid,
+          "validate: same accountUuid but mismatched oauth.organizationUuid -> invalid")
+    check(!ClaudeCLI.validate(oauth: makeOAuth(uuid: uuidB, org: orgB, token: "TOK_B"),
+                              account: makeAcct(uuid: uuidB, org: orgB, email: emailB),
+                              expectedAccountUuid: uuidA).isValid,
+          "validate: consistent pair for B but expected A -> invalid")
+    check(!ClaudeCLI.validate(oauth: makeOAuth(uuid: uuidA, org: orgA, token: "TOK_NO_ACCT_ORG"),
+                              account: makeAcct(uuid: uuidA, org: nil, email: emailA),
+                              expectedAccountUuid: uuidA).isValid,
+          "validate: oauth has organizationUuid while oauthAccount lacks it -> invalid")
+    check(!ClaudeCLI.validate(oauth: makeOAuth(uuid: "", org: orgA, token: "TOK_EMPTY_UUID"),
+                              account: makeAcct(uuid: uuidA, org: orgA, email: emailA),
+                              expectedAccountUuid: uuidA).isValid,
+          "validate: malformed empty oauth.accountUuid -> invalid")
+
+    MainActor.assumeIsolated {
+        let d = AppDelegate()
+        // Seed 3 clean profiles: A (direct), B (direct), C (VPN)
+        seedLive(desktopUuid: uuidA, cliAcct: makeAcct(uuid: uuidA, org: orgA, email: emailA), cliOauth: makeOAuth(uuid: uuidA, org: orgA, token: "SECRET_TOK_A"))
+        let accA = try! d.profiles.saveCurrent(name: "alpha@example.com")!
+        check(d.profiles.syncLiveCliToMatchingProfile()?.id == accA.id, "clean snapshotLive saves profile A")
+
+        seedLive(desktopUuid: uuidB, cliAcct: makeAcct(uuid: uuidB, org: orgB, email: emailB), cliOauth: makeOAuth(uuid: uuidB, org: orgB, token: "SECRET_TOK_B"))
+        let accB = try! d.profiles.saveCurrent(name: "beta@example.com")!
+        check(d.profiles.syncLiveCliToMatchingProfile()?.id == accB.id, "clean snapshotLive saves profile B")
+
+        seedLive(desktopUuid: uuidC, cliAcct: makeAcct(uuid: uuidC, org: orgC, email: emailC), cliOauth: makeOAuth(uuid: uuidC, org: orgC, token: "SECRET_TOK_C"))
+        var accC = try! d.profiles.saveCurrent(name: "gamma@example.com (VPN)")!
+        if let idx = d.profiles.store.accounts.firstIndex(where: { $0.id == accC.id }) {
+            d.profiles.store.accounts[idx].useHapp = true
+            accC = d.profiles.store.accounts[idx]
+            d.profiles.save()
+        }
+        check(d.profiles.syncLiveCliToMatchingProfile()?.id == accC.id, "clean snapshotLive saves profile C (VPN)")
+
+        // 2. Desynced live state (reproducing the exact Dec 2026 bug: ~/.claude.json = A, Keychain = banned account)
+        seedLive(desktopUuid: uuidA,
+                 cliAcct: makeAcct(uuid: uuidA, org: orgA, email: emailA),
+                 cliOauth: makeOAuth(uuid: uuidBanned, org: orgBanned, token: "SECRET_TOK_BANNED"))
+        check(ClaudeCLI.verifiedCurrentUuid() == nil, "desynced live CLI: verifiedCurrentUuid() returns nil")
+        check(!(ClaudeCLI.liveValidation()?.isValid ?? true), "desynced live CLI: liveValidation() reports invalid")
+        check(!ClaudeCLI.snapshotLive(into: accA, profileDir: d.profiles.profileDir(accA)), "snapshotLive refuses poisoned live Keychain")
+        check(d.profiles.syncLiveCliToMatchingProfile() == nil, "syncLiveCliToMatchingProfile refuses poisoned live Keychain")
+        // Verify saved profile A still has clean SECRET_TOK_A
+        let savedARaw = ClaudeCLI.readKeychain(service: ClaudeCLI.profileKeychainService(accA.id)) ?? ""
+        check(savedARaw.contains("SECRET_TOK_A") && !savedARaw.contains("SECRET_TOK_BANNED"), "saved profile A remains clean and uncorrupted")
+
+        // 3. Poison saved profile B in Keychain with banned account token -> rejected by hasSavedLogin, restore, and menu
+        let poisonedBJson = String(decoding: try! JSONSerialization.data(withJSONObject: makeOAuth(uuid: uuidBanned, org: orgBanned, token: "SECRET_TOK_BANNED")), as: UTF8.self)
+        try! ClaudeCLI.writeKeychain(service: ClaudeCLI.profileKeychainService(accB.id), value: poisonedBJson)
+        check(!d.profiles.hasCliLogin(accB), "hasCliLogin(B) returns false for poisoned Keychain profile")
+        if case .poisoned = d.profiles.cliLoginStatus(accB) { check(true, "cliLoginStatus(B) reports .poisoned") }
+        else { check(false, "cliLoginStatus(B) should report .poisoned") }
+
+        let menu1 = NSMenu()
+        d.menuNeedsUpdate(menu1)
+        check(menu1.items.contains { $0.title.contains("beta@example.com") && ($0.title.contains("mismatch") || $0.title.contains("конфликт")) },
+              "menu flags poisoned profile B with mismatch warning")
+        check(menu1.items.contains { $0.title.contains("⚠") },
+              "menu displays live CLI token mismatch warning")
+
+        let resPoison = try! ClaudeCLI.restoreDetailed(account: accB, profileDir: d.profiles.profileDir(accB))
+        if case .clearedPoisoned = resPoison { check(true, "restoreDetailed(B) refuses poisoned token and returns .clearedPoisoned") }
+        else { check(false, "restoreDetailed(B) should return .clearedPoisoned, got \(resPoison)") }
+        check(ClaudeCLI.readLiveOAuth() == nil && ClaudeCLI.currentAccount() == nil, "live CLI auth safely cleared after poisoned restore")
+        check(((ClaudeCLI.readLiveCredentialsDict()["mcpOAuth"] as? [String: Any])?["serverA"] as? [String: Any])?["token"] as? String == "mcp-keep",
+              "mcpOAuth preserved when clearing poisoned live CLI auth")
+        check(ClaudeCLI.readJson()["sharedSetting"] as? String == "keep-me",
+              "shared ~/.claude.json settings preserved when clearing poisoned live CLI auth")
+
+        // 3b. Poison profile B with SAME accountUuid but WRONG organizationUuid -> also rejected
+        let poisonedOrgB = String(decoding: try! JSONSerialization.data(withJSONObject: makeOAuth(uuid: uuidB, org: orgBanned, token: "SECRET_TOK_BADORG")), as: UTF8.self)
+        try! ClaudeCLI.writeKeychain(service: ClaudeCLI.profileKeychainService(accB.id), value: poisonedOrgB)
+        check(!d.profiles.hasCliLogin(accB), "hasCliLogin(B) rejects wrong organizationUuid even with matching accountUuid")
+
+        // 4. cli-save subcommand tests
+        // 4a. Desynced live state -> cli-save refuses
+        seedLive(desktopUuid: uuidA,
+                 cliAcct: makeAcct(uuid: uuidA, org: orgA, email: emailA),
+                 cliOauth: makeOAuth(uuid: uuidBanned, org: orgBanned, token: "SECRET_TOK_BANNED"))
+        let (rcDesync, outDesync) = runSubcommand(["cli-save", "--account-id", accA.id])
+        check(rcDesync != 0 && outDesync.contains("refused"), "cli-save refuses desynced live oauth/oauthAccount (rc=\(rcDesync))")
+
+        // 4b. User signed in to A in browser while cli-save expected C (VPN) with --clear-on-mismatch -> refuses & clears live CLI
+        seedLive(desktopUuid: uuidC,
+                 cliAcct: makeAcct(uuid: uuidA, org: orgA, email: emailA),
+                 cliOauth: makeOAuth(uuid: uuidA, org: orgA, token: "SECRET_TOK_A_NEW"))
+        let (rcWrong, outWrong) = runSubcommand(["cli-save", "--account-id", accC.id, "--clear-on-mismatch"])
+        check(rcWrong != 0 && outWrong.contains("refused"), "cli-save --account-id C refuses valid login for wrong account A (rc=\(rcWrong))")
+        let savedCRaw = ClaudeCLI.readKeychain(service: ClaudeCLI.profileKeychainService(accC.id)) ?? ""
+        check(savedCRaw.contains("SECRET_TOK_C") && !savedCRaw.contains("SECRET_TOK_A_NEW"), "profile C NOT overwritten by wrong-account cli-save")
+        check(ClaudeCLI.readLiveOAuth() == nil && ClaudeCLI.currentAccount() == nil, "--clear-on-mismatch cleared mismatched live CLI login")
+        check(((ClaudeCLI.readLiveCredentialsDict()["mcpOAuth"] as? [String: Any])?["serverA"] as? [String: Any])?["token"] as? String == "mcp-keep",
+              "--clear-on-mismatch preserved mcpOAuth")
+
+        // 4c. Valid login for B -> cli-save --account-id B succeeds and heals poisoned profile B
+        seedLive(desktopUuid: uuidB,
+                 cliAcct: makeAcct(uuid: uuidB, org: orgB, email: emailB),
+                 cliOauth: makeOAuth(uuid: uuidB, org: orgB, token: "SECRET_TOK_B_CLEAN"))
+        let (rcGood, _) = runSubcommand(["cli-save", "--account-id", accB.id, "--clear-on-mismatch"])
+        check(rcGood == 0 && d.profiles.hasCliLogin(accB), "cli-save --account-id B succeeds for matching account and heals profile B")
+
+        // 5. Full switchTo & VPN lifecycle tests with mock T3Code + mock ClaudeVPN + mock Terminal
+        var vpnUp = false
+        var vpnConnectShouldSucceed = true
+        var vpnShutdownShouldSucceed = true
+        var t3Open = true
+        var events: [String] = []
+        var launchedScripts: [(account: Account, script: String, relaunchT3: Bool)] = []
+
+        Happ.testController = .init(
+            installed: { true },
+            isConnected: { vpnUp },
+            connect: {
+                events.append("vpn-connect")
+                if vpnConnectShouldSucceed { vpnUp = true; return true }
+                return false
+            },
+            shutdown: {
+                events.append("vpn-shutdown")
+                if vpnShutdownShouldSucceed { vpnUp = false; return true }
+                return false
+            }
+        )
+        T3Code.testController = .init(
+            isRunning: { t3Open },
+            quit: { events.append("t3-quit"); t3Open = false; return true },
+            launch: { events.append("t3-launch"); t3Open = true; return 77701 }
+        )
+        ClaudeCLI.testTerminalLauncher = { target, script, relaunch in
+            events.append("terminal:\(target.name)")
+            launchedScripts.append((target, script, relaunch))
+            return true
+        }
+        defer {
+            Happ.testController = nil
+            T3Code.testController = nil
+            ClaudeCLI.testTerminalLauncher = nil
+        }
+
+        var done = false
+        Task { @MainActor in
+            func drainMainTasks() async {
+                for _ in 0..<4 { await Task.yield() }
+                try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+            // 5a. Start on A with DESYNCED live Keychain (banned token): switchTo(A) must NOT short-circuit, must heal live Keychain!
+            seedLive(desktopUuid: uuidA,
+                     cliAcct: makeAcct(uuid: uuidA, org: orgA, email: emailA),
+                     cliOauth: makeOAuth(uuid: uuidBanned, org: orgBanned, token: "SECRET_TOK_BANNED"))
+            events.removeAll(); d.lastAlert = nil
+            let okHeal = await d.switchTo(accA)
+            await drainMainTasks()
+            check(okHeal && d.lastAlert == nil, "switchTo(A) when live CLI was desynced succeeds cleanly")
+            check(ClaudeCLI.verifiedCurrentUuid() == uuidA && (ClaudeCLI.readLiveOAuth()?["accessToken"] as? String) == "SECRET_TOK_A",
+                  "switchTo(A) repaired live Keychain from clean saved profile A")
+
+            // 5b. Switch A (direct) -> C (VPN): verifies order t3-quit -> vpn-connect -> t3-launch and clean tokens
+            events.removeAll(); d.lastAlert = nil
+            let okAC = await d.switchTo(accC)
+            await drainMainTasks()
+            check(okAC && d.lastAlert == nil && vpnUp, "switch A -> C-VPN connects ClaudeVPN without alert")
+            check(events == ["t3-quit", "vpn-connect", "t3-launch"], "A -> C-VPN lifecycle order: \(events)")
+            check(ClaudeCLI.verifiedCurrentUuid() == uuidC && (ClaudeCLI.readLiveOAuth()?["accessToken"] as? String) == "SECRET_TOK_C",
+                  "C-VPN CLI token cleanly restored without mixing A")
+
+            // 5c. Switch C (VPN) -> A (direct) when VPN shutdown FAILS: must abort, NOT load A under VPN
+            vpnShutdownShouldSucceed = false
+            events.removeAll(); d.lastAlert = nil
+            let okCAFail = await d.switchTo(accA)
+            await drainMainTasks()
+            check(!okCAFail && d.lastAlert != nil && vpnUp, "C-VPN -> A aborts with alert when ClaudeVPN fails to disconnect")
+            check(ClaudeCLI.verifiedCurrentUuid() == uuidC, "aborted VPN shutdown leaves C active and never loads A under VPN")
+            vpnShutdownShouldSucceed = true
+
+            // 5d. Switch C (VPN) -> A (direct) normally: disconnects VPN, restores A
+            t3Open = true
+            events.removeAll(); d.lastAlert = nil
+            let okCA = await d.switchTo(accA)
+            await drainMainTasks()
+            check(okCA && d.lastAlert == nil && !vpnUp, "switch C-VPN -> A disconnects ClaudeVPN")
+            check(events == ["t3-quit", "vpn-shutdown", "t3-launch"], "C-VPN -> A lifecycle order: \(events)")
+            check(ClaudeCLI.verifiedCurrentUuid() == uuidA && (ClaudeCLI.readLiveOAuth()?["accessToken"] as? String) == "SECRET_TOK_A",
+                  "A CLI token cleanly restored after leaving VPN account")
+
+            // 5e. Switch A (direct) -> C (VPN) when VPN connect FAILS: aborts, leaves A intact, relaunches T3
+            vpnConnectShouldSucceed = false
+            events.removeAll(); d.lastAlert = nil
+            let okACFail = await d.switchTo(accC)
+            await drainMainTasks()
+            check(!okACFail && d.lastAlert != nil && !vpnUp, "A -> C-VPN aborts with alert when ClaudeVPN fails to connect")
+            check(ClaudeCLI.verifiedCurrentUuid() == uuidA, "aborted VPN connect leaves A active and never loads C without VPN")
+            vpnConnectShouldSucceed = true
+
+            // 5f. Poison profile B again, switch A -> B: refuses poisoned token, alerts, clears live CLI, preserves mcpOAuth
+            try! ClaudeCLI.writeKeychain(service: ClaudeCLI.profileKeychainService(accB.id), value: poisonedBJson)
+            t3Open = true; events.removeAll(); d.lastAlert = nil
+            let okABPoison = await d.switchTo(accB)
+            await drainMainTasks()
+            check(okABPoison && d.lastAlert != nil, "switch A -> poisoned B triggers mismatch warning alert")
+            check(ClaudeCLI.readLiveOAuth() == nil && ClaudeCLI.currentAccount() == nil, "switch to poisoned B leaves live CLI safely cleared (never loads banned token)")
+            check(((ClaudeCLI.readLiveCredentialsDict()["mcpOAuth"] as? [String: Any])?["serverA"] as? [String: Any])?["token"] as? String == "mcp-keep",
+                  "switch to poisoned B preserves mcpOAuth")
+
+            // 5g. Switch back to A, then test direct account with stray VPN connected -> disconnects VPN!
+            _ = await d.switchTo(accA)
+            await drainMainTasks()
+            vpnUp = true; t3Open = true; events.removeAll(); d.lastAlert = nil
+            let okStrayVpn = await d.switchTo(accA)
+            await drainMainTasks()
+            check(okStrayVpn && !vpnUp && events == ["t3-quit", "vpn-shutdown", "t3-launch"],
+                  "switchTo(current direct account) with stray VPN disconnects ClaudeVPN (\(events))")
+
+            // 5h. signInCli(for: C-VPN) from direct A: connects VPN BEFORE opening Terminal, opens Terminal ONCE, verifies script flags
+            t3Open = true; vpnUp = false; events.removeAll(); launchedScripts.removeAll(); d.lastAlert = nil
+            let okCliVpn = await d.signInCli(for: accC)
+            await drainMainTasks()
+            check(okCliVpn && vpnUp && launchedScripts.count == 1,
+                  "signInCli(C-VPN) raises ClaudeVPN and opens Terminal exactly once (count=\(launchedScripts.count))")
+            check(events == ["t3-quit", "vpn-connect", "terminal:\(accC.name)"],
+                  "signInCli(C-VPN) exact event order (no premature T3 launch): \(events)")
+            if let launched = launchedScripts.first {
+                check(launched.relaunchT3 == true, "signInCli preserves relaunchT3=true when T3 was open")
+                check(launched.script.contains("ensure-vpn --account-id '\(accC.id)'"), "Terminal script verifies VPN via ensure-vpn --account-id")
+                check(launched.script.contains("auth login --claudeai --email '\(emailC)'"), "Terminal script passes --email hint for C")
+                check(launched.script.contains("cli-save --account-id '\(accC.id)' --clear-on-mismatch"), "Terminal script enforces strict cli-save --account-id --clear-on-mismatch")
+                // Verify launch-t3 is NOT inside the cli-save failure else branch
+                let parts = launched.script.components(separatedBy: "cli-save --account-id")
+                let afterSave = parts.count > 1 ? parts[1] : ""
+                let failBranch = afterSave.components(separatedBy: "  else\n").dropFirst().first?.components(separatedBy: "  fi").first ?? ""
+                check(!failBranch.contains("launch-t3"), "Terminal script does NOT relaunch T3 Code when cli-save rejects wrong account")
+            }
+
+            // 5i. performCliLogin(for: C-VPN) when VPN is down and fails to connect: refuses to open Terminal!
+            vpnUp = false; vpnConnectShouldSucceed = false
+            launchedScripts.removeAll(); d.lastAlert = nil
+            let okFailLogin = await d.performCliLogin(for: accC, relaunchT3: false)
+            check(!okFailLogin && launchedScripts.isEmpty && d.lastAlert != nil,
+                  "performCliLogin(C-VPN) refuses to open Terminal when ClaudeVPN cannot connect")
+            vpnConnectShouldSucceed = true
+
+            // 5j. Claude Desktop snapshot & restore poisoning guards
+            seedLive(desktopUuid: uuidA, cliAcct: makeAcct(uuid: uuidA, org: orgA, email: emailA), cliOauth: makeOAuth(uuid: uuidA, org: orgA, token: "SECRET_TOK_A"))
+            var mismatchedTarget = accB
+            var snapRejected = false
+            do { try d.profiles.snapshot(into: &mismatchedTarget) } catch { snapRejected = true }
+            check(snapRejected, "Desktop Profiles.snapshot refuses overwriting B with live Desktop account A")
+
+            let bCfgFile = d.profiles.profileDir(accB).appendingPathComponent("config-auth.json")
+            let origBCfg = try! Data(contentsOf: bCfgFile)
+            let poisonedDesktopCfg = try! JSONSerialization.data(withJSONObject: ["lastKnownAccountUuid": uuidBanned, "oauth:tokenCache": "desk-tok-banned"])
+            try! poisonedDesktopCfg.write(to: bCfgFile)
+            var restoreRejected = false
+            do { try d.profiles.restore(accB) } catch { restoreRejected = true }
+            check(restoreRejected && d.profiles.currentUuid() == uuidA,
+                  "Desktop Profiles.restore refuses poisoned config-auth.json without touching live Claude dir")
+            try! origBCfg.write(to: bCfgFile)
+
+            // 5k. Unavailable account (auth_rejected in usage/state.json) moves to bottom of menu with muted+red styling
+            try! fm.createDirectory(at: UsageCollector.stateFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let fakeState: [String: Any] = ["accounts": [
+                ["uuid": uuidA, "lastPoll": ["status": "ok"]],
+                ["uuid": uuidB, "lastPoll": ["status": "auth_rejected"]],
+                ["uuid": uuidC, "lastPoll": ["status": "ok"]],
+            ]]
+            try! JSONSerialization.data(withJSONObject: fakeState).write(to: UsageCollector.stateFile)
+            let menuUnavail = NSMenu()
+            d.menuNeedsUpdate(menuUnavail)
+            let claudePickItems = menuUnavail.items.filter { $0.action == #selector(AppDelegate.pickAccount(_:)) }
+            let lastItem = claudePickItems.last
+            check((lastItem?.representedObject as? String) == accB.id,
+                  "unavailable (auth_rejected) account B sorted to bottom of Claude menu")
+            check((lastItem?.title.contains("unavailable") == true || lastItem?.title.contains("недоступен") == true)
+                  && lastItem?.attributedTitle != nil,
+                  "unavailable account B shows styled unavailable badge in menu")
+
+            done = true
+        }
+        while !done { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+    }
+
+    // 6. Secret hygiene check: no access/refresh tokens leaked to switcher.log or accounts.json
+    let logText = (try? String(contentsOf: Log.file, encoding: .utf8)) ?? ""
+    check(!logText.contains("SECRET_TOK_") && !logText.contains("SECRET_REFRESH_"),
+          "no CLI accessToken or refreshToken leaked into switcher.log")
+    let acctJson = (try? String(contentsOf: accountsFile, encoding: .utf8)) ?? ""
+    check(!acctJson.contains("SECRET_TOK_") && !acctJson.contains("SECRET_REFRESH_"),
+          "no CLI accessToken or refreshToken stored in accounts.json")
+    print(failures == 0 ? "RESULT: all passed, no failures" : "RESULT: \(failures) failures")
     exit(failures == 0 ? 0 : 1)
 }
 
@@ -3058,6 +5190,237 @@ if args.count >= 2, args[1] == "codex-list" {
         }
     }
     exit(0)
+}
+
+if args.count >= 2, args[1] == "antigravity-list" {
+    let p = Profiles()
+    let list = AntigravityAccounts.discover(in: p)
+    if args.contains("--json") {
+        let rows: [[String: Any]] = list.map { ag in
+            ["id": ag.saved?.id ?? NSNull(), "email": ag.email, "displayName": ag.displayName,
+             "plan": ag.planName ?? NSNull(), "active": ag.isActive, "saved": ag.saved != nil,
+             "hasCredential": ag.hasStoredCredential]
+        }
+        let data = try! JSONSerialization.data(withJSONObject: rows, options: [.prettyPrinted, .sortedKeys])
+        print(String(decoding: data, as: UTF8.self))
+    } else {
+        print("live Antigravity:", AntigravityAccounts.currentEmail() ?? "nobody")
+        if list.isEmpty { print("no Antigravity accounts") }
+        for ag in list {
+            print(ag.isActive ? "✓" : " ", ag.displayName, "<\(ag.email)>",
+                  "plan=\(ag.planName ?? "-")", ag.saved != nil ? "[saved]" : "[live-only]")
+        }
+    }
+    exit(0)
+}
+
+if args.count >= 2, args[1] == "antigravity-save-current" {
+    let p = Profiles()
+    var name: String? = nil
+    var plan: String? = nil
+    if let i = args.firstIndex(of: "--name"), i + 1 < args.count { name = args[i + 1] }
+    if let i = args.firstIndex(of: "--plan"), i + 1 < args.count { plan = args[i + 1] }
+    do {
+        guard let saved = try AntigravityAccounts.saveCurrent(in: p, name: name, planName: plan) else {
+            print("error: no active Antigravity account in Keychain (gemini / antigravity)"); exit(1)
+        }
+        print("saved:", saved.name, "<\(saved.email)>", "plan=\(saved.planName ?? "-")", "id=\(saved.id)")
+    } catch {
+        print("error:", error.localizedDescription); exit(1)
+    }
+    exit(0)
+}
+
+if args.count >= 2, args[1] == "antigravity-add-token" {
+    let p = Profiles()
+    var name: String? = nil
+    if let i = args.firstIndex(of: "--name"), i + 1 < args.count { name = args[i + 1] }
+    let tokenData = FileHandle.standardInput.readDataToEndOfFile()
+    let rt = String(decoding: tokenData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !rt.isEmpty else {
+        print("usage: printf '%s' '<refresh_token>' | ClaudeSwitcher antigravity-add-token [--name <name>]"); exit(2)
+    }
+    var exitCode: Int32 = 0
+    var done = false
+    MainActor.assumeIsolated {
+        Task { @MainActor in
+            do {
+                let (saved, hasAicode) = try await AntigravityAccounts.addByRefreshToken(rt, name: name, in: p)
+                print("added:", saved.name, "<\(saved.email)>", "plan=\(saved.planName ?? "-")", "aicode=\(hasAicode)", "id=\(saved.id)")
+            } catch {
+                print("error:", error.localizedDescription)
+                exitCode = 1
+            }
+            done = true
+        }
+        while !done { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+    }
+    exit(exitCode)
+}
+
+// Antigravity accounts self-test on fake Keychain and fake store (never touches real Keychain, Antigravity or T3 Code).
+if args.count >= 2, args[1] == "antigravity-selftest" {
+    let env = ProcessInfo.processInfo.environment
+    if env["CLAUDE_SWITCHER_AG_SELFTEST_CHILD"] != "1" {
+        let root = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("claude-switcher-ag-selftest-\(UUID().uuidString.prefix(8))")
+        let p = Process(); p.executableURL = URL(fileURLWithPath: CommandLine.arguments[0]); p.arguments = ["antigravity-selftest"]
+        var e = env
+        e["CLAUDE_SWITCHER_AG_SELFTEST_CHILD"] = "1"
+        e["CLAUDE_SWITCHER_FAKE_CLAUDE"] = "1"
+        e["CLAUDE_SWITCHER_STORE_DIR"] = root.appendingPathComponent("store").path
+        e["CLAUDE_SWITCHER_CLI_KEYCHAIN_FILE"] = root.appendingPathComponent("keychain.json").path
+        e["CLAUDE_SWITCHER_LOG_DIR"] = root.appendingPathComponent("logs").path
+        e["CLAUDE_SWITCHER_GEMINI_DIR"] = root.appendingPathComponent("gemini").path
+        p.environment = e
+        try! p.run(); p.waitUntilExit()
+        try? fm.removeItem(at: root)
+        exit(p.terminationStatus)
+    }
+    var failures = 0
+    func check(_ ok: Bool, _ what: String) { print(ok ? "  ✓" : "  ✗ FAILED:", what); if !ok { failures += 1 } }
+    print("Antigravity self-test. Store: \(storeDir.path)")
+    func makePayload(email: String, secret: String) -> String {
+        let obj: [String: Any] = [
+            "token": [
+                "access_token": "ya29.fake-\(secret)",
+                "token_type": "Bearer",
+                "refresh_token": "1//0fake-\(secret)",
+                "expiry": "2030-01-01T00:00:00Z",
+                "expires_in": 3599,
+            ],
+            "auth_method": "consumer",
+            "id_token_email": email,
+        ]
+        return String(decoding: try! JSONSerialization.data(withJSONObject: obj), as: UTF8.self)
+    }
+    MainActor.assumeIsolated {
+        let d = AppDelegate()
+        // 1. Seed live Keychain with Account A + existing fallback file
+        let fb = AntigravityAccounts.fallbackFiles[0]
+        try! fm.createDirectory(at: fb.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try! "stale".write(to: fb, atomically: true, encoding: .utf8)
+        let projFile = AntigravityAccounts.defaultProjectIdFile
+        try! fm.createDirectory(at: projFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try! "old-project".write(to: projFile, atomically: true, encoding: .utf8)
+        let payA = makePayload(email: "alpha@example.com", secret: "SECRET_ALPHA_TOKEN")
+        let payB = makePayload(email: "beta@example.com", secret: "SECRET_BETA_TOKEN")
+        try! AntigravityAccounts.writeLivePayloadJson(payA)
+        check(AntigravityAccounts.currentEmail() == "alpha@example.com", "live Keychain decodes go-keyring-base64 email")
+        check((try? String(contentsOf: fb, encoding: .utf8)) == payA, "existing fallback file synced on write")
+
+        // 2. Save current account A and add account B directly into store + fake keychain
+        let savedA = try! AntigravityAccounts.saveCurrent(in: d.profiles, name: "Alpha", planName: "Ultra")!
+        let savedB = AntigravityAccount(id: UUID().uuidString, name: "Beta", email: "beta@example.com", planName: "Ultra", savedAt: Date())
+        try! AntigravityAccounts.writeStoredPayloadJson(payB, for: savedB)
+        d.profiles.store.antigravityAccounts.append(savedB)
+        d.profiles.save()
+
+        let list1 = AntigravityAccounts.discover(in: d.profiles)
+        check(list1.count == 2 && list1[0].isActive && !list1[1].isActive, "discover shows 2 accounts with Alpha active")
+
+        // 3. Menu renders Antigravity section with both items and Add-by-token action
+        let menu = NSMenu()
+        d.menuNeedsUpdate(menu)
+        check(menu.items.contains { $0.title == L("Antigravity accounts", "Аккаунты Antigravity") }, "menu has Antigravity header")
+        let agItems = menu.items.filter { $0.action == #selector(AppDelegate.pickAntigravityAccount(_:)) }
+        check(agItems.count == 2 && agItems[0].state == .on && agItems[1].state == .off, "menu lists both Antigravity accounts with checkmark on active")
+        check(menu.items.contains { $0.action == #selector(AppDelegate.addAntigravityByTokenAction) }, "menu has Add Antigravity by token item")
+
+        // 4. Switch Alpha -> Beta with fake running Antigravity.app & T3 Code
+        var events: [String] = []
+        AntigravityApp.testController = .init(
+            isRunning: { true },
+            quit: { events.append("ag-quit"); return true },
+            launch: { events.append("ag-launch"); return 101 }
+        )
+        T3Code.testController = .init(
+            isRunning: { true },
+            quit: { events.append("t3-quit"); return true },
+            launch: { events.append("t3-launch"); return 102 }
+        )
+        var done = false
+        Task { @MainActor in
+            await d.switchAntigravityTo(list1[1])
+            check(d.lastAlert == nil, "no alert on switch\(d.lastAlert.map { ": \($0)" } ?? "")")
+            check(AntigravityAccounts.currentEmail() == "beta@example.com", "live Keychain switched to Beta")
+            check((try? String(contentsOf: fb, encoding: .utf8)) == payB, "fallback file updated to Beta")
+            check(!fm.fileExists(atPath: projFile.path), "default_project_id.txt cleared on switch")
+            check(events == ["ag-quit", "t3-quit", "ag-launch", "t3-launch"], "quit & relaunched both Antigravity and T3 Code: \(events)")
+            check(UsageCollector.lastRequest?.provider == "antigravity", "triggered collector notification for antigravity")
+
+            // 5. Switch back Beta -> Alpha
+            let list2 = AntigravityAccounts.discover(in: d.profiles)
+            check(!list2[0].isActive && list2[1].isActive, "discover now shows Beta active")
+            await d.switchAntigravityTo(list2[0])
+            check(AntigravityAccounts.currentEmail() == "alpha@example.com", "switched back to Alpha cleanly")
+            check(AntigravityAccounts.readStoredPayload(for: savedA)?.email == "alpha@example.com", "Alpha credential preserved in Keychain")
+
+            // 6. Anti-poisoning guards for Antigravity (wrong email in Keychain slot, missing tokens, JWT email mismatch)
+            var writeWrongRejected = false
+            do { try AntigravityAccounts.writeStoredPayloadJson(payA, for: savedB) } catch { writeWrongRejected = true }
+            check(writeWrongRejected, "writeStoredPayloadJson refuses storing Alpha payload into Beta slot")
+
+            let emptyTokPayload = String(decoding: try! JSONSerialization.data(withJSONObject: ["id_token_email": "beta@example.com", "token": [:]]), as: UTF8.self)
+            var writeEmptyRejected = false
+            do { try AntigravityAccounts.writeStoredPayloadJson(emptyTokPayload, for: savedB) } catch { writeEmptyRejected = true }
+            check(writeEmptyRejected, "writeStoredPayloadJson refuses payload with no access/refresh tokens")
+
+            // Poison Beta Keychain slot directly with Alpha's payload -> rejected in discover, menu, and switchAntigravityTo
+            try! ClaudeCLI.writeKeychain(service: AntigravityAccounts.profileKeychainService(savedB.id), value: payA)
+            check(AntigravityAccounts.storedPayloadError(for: savedB) != nil, "storedPayloadError detects Alpha payload poisoned into Beta slot")
+            check(AntigravityAccounts.readStoredPayload(for: savedB) == nil, "readStoredPayload rejects poisoned Beta slot")
+            let listPoison = AntigravityAccounts.discover(in: d.profiles)
+            let betaPoison = listPoison.first { $0.saved?.id == savedB.id }!
+            check(!betaPoison.hasStoredCredential && betaPoison.poisonedReason != nil, "discover flags poisoned Beta slot")
+            let menuPoison = NSMenu()
+            d.menuNeedsUpdate(menuPoison)
+            let betaItem = menuPoison.items.first { ($0.representedObject as? String) == savedB.id }
+            check(betaItem?.isEnabled == false && (betaItem?.title.contains("mismatch") == true || betaItem?.title.contains("конфликт") == true),
+                  "menu disables poisoned Antigravity item and marks token mismatch")
+            events.removeAll(); d.lastAlert = nil
+            await d.switchAntigravityTo(betaPoison)
+            check(d.lastAlert != nil && events.isEmpty && AntigravityAccounts.currentEmail() == "alpha@example.com",
+                  "switchAntigravityTo refuses poisoned Beta BEFORE quitting apps or touching live Keychain")
+
+            // Live JWT id_token email mismatch -> syncLiveToMatchingProfile must NOT overwrite clean Alpha slot
+            func agJwt(_ claims: [String: Any]) -> String {
+                func enc(_ o: [String: Any]) -> String {
+                    try! JSONSerialization.data(withJSONObject: o).base64EncodedString()
+                        .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+                }
+                return "\(enc(["alg": "none"])).\(enc(claims)).sig"
+            }
+            let mismatchLiveObj: [String: Any] = [
+                "token": ["access_token": "ya29.fake-MISMATCH", "refresh_token": "1//0fake-MISMATCH"],
+                "id_token_email": "alpha@example.com",
+                "id_token": agJwt(["email": "beta@example.com"]),
+            ]
+            let mismatchLiveJson = String(decoding: try! JSONSerialization.data(withJSONObject: mismatchLiveObj), as: UTF8.self)
+            try! ClaudeCLI.writeKeychain(service: AntigravityAccounts.fakeLiveKeychainKey, value: AntigravityAccounts.encodeGoKeyring(mismatchLiveJson))
+            check(AntigravityAccounts.syncLiveToMatchingProfile(in: d.profiles) == nil,
+                  "syncLiveToMatchingProfile refuses live payload with id_token JWT email != id_token_email")
+            check(AntigravityAccounts.readStoredPayload(for: savedA)?.refreshToken == "1//0fake-SECRET_ALPHA_TOKEN",
+                  "saved Alpha Keychain slot remains clean after live JWT mismatch")
+
+            // Restore clean payA live & payB stored
+            try! AntigravityAccounts.writeLivePayloadJson(payA)
+            try! AntigravityAccounts.writeStoredPayloadJson(payB, for: savedB)
+
+            done = true
+        }
+        while !done { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+    }
+    let ledgerText = (try? String(contentsOf: AntigravityAccounts.switchLedgerFile, encoding: .utf8)) ?? ""
+    let ledgerLines = ledgerText.split(separator: "\n")
+    check(ledgerLines.count == 2 && !ledgerText.contains("@"), "switch ledger has 2 hash-only entries (no raw emails)")
+    let logText = (try? String(contentsOf: Log.file, encoding: .utf8)) ?? ""
+    check(!logText.contains("SECRET_ALPHA_TOKEN") && !logText.contains("SECRET_BETA_TOKEN") && !logText.contains("ya29.fake") && !logText.contains("1//0fake") && !logText.contains("alpha@example.com") && !logText.contains("beta@example.com"),
+          "no tokens or raw Antigravity emails leaked in switcher.log")
+    let acctJson = (try? String(contentsOf: accountsFile, encoding: .utf8)) ?? ""
+    check(!acctJson.contains("SECRET_ALPHA_TOKEN") && !acctJson.contains("SECRET_BETA_TOKEN") && !acctJson.contains("1//0fake"),
+          "no tokens stored in accounts.json")
+    print(failures == 0 ? "RESULT: all passed, no failures" : "RESULT: \(failures) failures")
+    exit(failures == 0 ? 0 : 1)
 }
 
 // Codex accounts on made-up files in a temporary folder: discovery rules and switchCodexTo with a fake
@@ -3293,6 +5656,54 @@ if args.count >= 2, args[1] == "codex-selftest" {
             check(d.lastAlert != nil && t3Events == ["quit", "launch"],
                   "shared-email workspace with id-less auth.json: rejected as ambiguous, T3 still relaunched")
 
+            // --- Codex token integrity guard: mismatched access_token JWT vs id_token / account_id must NOT land ---
+            let poisonedCodexPath = root.appendingPathComponent("promote/M_POISON.json")
+            let poisonedCodexObj: [String: Any] = [
+                "auth_mode": "chatgpt",
+                "tokens": [
+                    "account_id": B,
+                    "refresh_token": "never-read",
+                    "id_token": jwt(["email": "pro.user@example.com", "https://api.openai.com/auth": ["chatgpt_account_id": B, "chatgpt_plan_type": "prolite"]]),
+                    "access_token": jwt(["https://api.openai.com/auth": ["chatgpt_account_id": A], "https://api.openai.com/profile": ["email": "plus.user@example.com"]]),
+                ],
+            ]
+            try! JSONSerialization.data(withJSONObject: poisonedCodexObj).write(to: poisonedCodexPath)
+            check(CodexAccounts.identityIntegrityError(authFile: poisonedCodexPath) != nil,
+                  "CodexAccounts.identityIntegrityError catches access_token JWT account_id != id_token account_id")
+            let badTopIdPath = root.appendingPathComponent("promote/M_BADTOP.json")
+            let badTopObj: [String: Any] = [
+                "auth_mode": "chatgpt",
+                "tokens": [
+                    "account_id": B,
+                    "refresh_token": "never-read",
+                    "id_token": jwt(["email": "pro.user@example.com", "https://api.openai.com/auth": ["chatgpt_account_id": A, "chatgpt_plan_type": "prolite"]]),
+                ],
+            ]
+            try! JSONSerialization.data(withJSONObject: badTopObj).write(to: badTopIdPath)
+            check(CodexAccounts.identityIntegrityError(authFile: badTopIdPath) != nil,
+                  "CodexAccounts.identityIntegrityError catches tokens.account_id != id_token chatgpt_account_id")
+            // Inject poisoned file into promote target M_POISON and verify switchCodexTo rejects it with alert
+            var m3 = (try! JSONSerialization.jsonObject(with: Data(contentsOf: CodexAccounts.managedFile))) as! [String: Any]
+            let W_POISON = "bbbbbbbb-0000-4000-8000-0000000000bb"
+            let poisonedPromoteForW = root.appendingPathComponent("promote/M_P1.json")
+            let poisonedForWObj: [String: Any] = [
+                "auth_mode": "chatgpt",
+                "tokens": [
+                    "account_id": W_POISON,
+                    "refresh_token": "never-read",
+                    "id_token": jwt(["email": "poison@example.com", "https://api.openai.com/auth": ["chatgpt_account_id": W_POISON, "chatgpt_plan_type": "plus"]]),
+                    "access_token": jwt(["https://api.openai.com/auth": ["chatgpt_account_id": A], "https://api.openai.com/profile": ["email": "plus.user@example.com"]]),
+                ],
+            ]
+            try! JSONSerialization.data(withJSONObject: poisonedForWObj).write(to: poisonedPromoteForW)
+            m3["accounts"] = (m3["accounts"] as! [[String: Any]]) + [["id": "M_P1", "email": "poison@example.com", "workspaceAccountID": W_POISON]]
+            try! JSONSerialization.data(withJSONObject: m3).write(to: CodexAccounts.managedFile)
+            list = CodexAccounts.discover()
+            d.lastAlert = nil
+            await d.switchCodexTo(list.first { $0.accountId == W_POISON }!)
+            check(d.lastAlert != nil && (d.lastAlertText?.contains("integrity") == true || d.lastAlertText?.contains("целостности") == true),
+                  "switchCodexTo rejects promoted auth.json with mismatched access_token JWT")
+
             // Restore clean account A before finishing codex-selftest checks
             T3Code.testController = nil
             d.lastAlert = nil
@@ -3437,8 +5848,25 @@ if args.count >= 2, args[1] == "codex-selftest" {
     exit(failures == 0 ? 0 : 1)
 }
 
-if args.count >= 2, ["list", "add-current", "restore", "set-happ", "happ-test", "cli-status", "cli-save", "cli-login", "launch-t3"].contains(args[1]) {
+if args.count >= 2, ["list", "add-current", "restore", "set-happ", "happ-test", "cli-status", "cli-save", "cli-login", "ensure-vpn", "launch-t3"].contains(args[1]) {
     let p = Profiles()
+    func formatCliStatus(_ a: Account) -> String {
+        switch p.cliLoginStatus(a) {
+        case .valid: return "[CLI ok]"
+        case .missing: return "[CLI missing]"
+        case .poisoned(let reason): return "[CLI POISONED: \(reason)]"
+        }
+    }
+    func formatLiveCliState() -> String {
+        switch ClaudeCLI.liveValidation() {
+        case .valid(let uuid, let org, let email):
+            return "valid uuid=\(uuid) org=\(org ?? "-") email=\(email ?? "-")"
+        case .invalid(let reason):
+            return "MISMATCH (\(reason))"
+        case nil:
+            return "signed out"
+        }
+    }
     do {
         switch args[1] {
         case "launch-t3":
@@ -3454,32 +5882,94 @@ if args.count >= 2, ["list", "add-current", "restore", "set-happ", "happ-test", 
             exit(ok ? 0 : 1)
         case "list":
             print("current desktop uuid:", p.currentUuid() ?? "-")
-            print("current cli uuid:", ClaudeCLI.currentUuid() ?? "-", ClaudeCLI.currentEmail() ?? "")
+            print("current cli:", formatLiveCliState())
             for a in p.store.accounts {
                 print(a.id == p.store.activeId ? "*" : " ", a.name, a.accountUuid ?? "-",
-                      p.hasCliLogin(a) ? "[CLI ok]" : "[CLI missing]",
-                      a.useHapp == true ? "VPN Happ" : "")
+                      formatCliStatus(a),
+                      a.useHapp == true ? "ClaudeVPN" : "")
             }
         case "cli-status":
-            print("CLI uuid:", ClaudeCLI.currentUuid() ?? "-", "| email:", ClaudeCLI.currentEmail() ?? "-")
+            print("CLI live:", formatLiveCliState())
+            print("ClaudeVPN:", Happ.state(), "| connected:", Happ.isConnected())
             print("T3 Code running:", T3Code.realRunning != nil)
             let runs = T3Code.activeRuns()
             print("T3 Code active runs:", runs.count)
             for r in runs { print("  -", r.title.isEmpty ? r.threadId : r.title, "(\(r.provider), \(r.status))") }
             for a in p.store.accounts {
-                print(" ", a.name, "-> CLI saved:", p.hasCliLogin(a))
+                print(" ", a.name, "->", formatCliStatus(a), a.useHapp == true ? "(ClaudeVPN)" : "(direct)")
             }
         case "cli-save":
-            if let a = p.syncLiveCliToMatchingProfile() {
-                print("saved CLI login for:", a.name, a.accountUuid ?? "-")
+            var targetId: String? = nil
+            var expectedEmail: String? = nil
+            let clearOnMismatch = args.contains("--clear-on-mismatch")
+            if let i = args.firstIndex(of: "--account-id"), i + 1 < args.count { targetId = args[i + 1] }
+            if let i = args.firstIndex(of: "--expected-email"), i + 1 < args.count { expectedEmail = args[i + 1] }
+            var expectedTarget: Account? = nil
+            if let targetId {
+                guard let found = p.store.accounts.first(where: { $0.id == targetId }) else {
+                    print("ERROR: no account found with id \(targetId)")
+                    exit(2)
+                }
+                expectedTarget = found
+            }
+            switch ClaudeCLI.saveLive(
+                expectedTarget: expectedTarget,
+                expectedEmail: expectedEmail,
+                clearLiveOnMismatch: clearOnMismatch,
+                in: p
+            ) {
+            case .saved(_, let name, let uuid, let org, let email):
+                print("saved CLI login for:", name, "uuid=\(uuid)", "org=\(org ?? "-")", "email=\(email ?? "-")")
+            case .failed(let reason, _):
+                print("ERROR cli-save refused:", reason)
+                exit(1)
+            }
+        case "ensure-vpn":
+            var target: Account? = nil
+            if let i = args.firstIndex(of: "--account-id"), i + 1 < args.count {
+                target = p.store.accounts.first { $0.id == args[i + 1] }
+            } else if args.count >= 3 {
+                target = p.store.accounts.first { $0.name == args[2] }
+            }
+            guard let target else { print("usage: ensure-vpn --account-id <id> | <name>"); exit(2) }
+            var ok = false
+            var errMsg: String? = nil
+            var done = false
+            MainActor.assumeIsolated {
+                Task { @MainActor in
+                    let r = await Happ.ensureForAccount(target)
+                    ok = r.ok
+                    errMsg = r.errorMessage
+                    done = true
+                }
+                while !done { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+            }
+            if ok {
+                print("VPN ok for \(target.name): \(target.useHapp == true ? "ClaudeVPN connected" : "direct (no VPN)")")
             } else {
-                print("no matching account for CLI uuid:", ClaudeCLI.currentUuid() ?? "-")
+                print("ERROR:", errMsg ?? "VPN state mismatch")
                 exit(1)
             }
         case "cli-login":
             guard args.count >= 3, let a = p.store.accounts.first(where: { $0.name == args[2] }) else { print("usage: cli-login <name>"); exit(2) }
-            guard ClaudeCLI.launchTerminalLogin(for: a, relaunchT3: false) else { print("failed to open Terminal"); exit(1) }
-            print("opened Terminal login for:", a.name)
+            var vpnOk = false
+            var vpnErr: String? = nil
+            var done = false
+            MainActor.assumeIsolated {
+                Task { @MainActor in
+                    let r = await Happ.ensureForAccount(a)
+                    vpnOk = r.ok
+                    vpnErr = r.errorMessage
+                    done = true
+                }
+                while !done { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+            }
+            guard vpnOk else {
+                print("ERROR: refusing to start CLI login:", vpnErr ?? "ClaudeVPN mismatch")
+                exit(1)
+            }
+            guard ClaudeCLI.launchTerminalLogin(for: a, profileDir: p.profileDir(a), relaunchT3: false) else { print("failed to open Terminal"); exit(1) }
+            print("opened Terminal login for:", a.name, a.useHapp == true ? "(via ClaudeVPN)" : "(direct)")
         case "set-happ":   // ClaudeSwitcher set-happ <name> on|off
             guard args.count >= 4, let i = p.store.accounts.firstIndex(where: { $0.name == args[2] }) else { print("usage: set-happ <name> on|off"); exit(2) }
             p.store.accounts[i].useHapp = args[3] == "on" ? true : nil; p.save()
@@ -3511,9 +6001,13 @@ if args.count >= 2, ["list", "add-current", "restore", "set-happ", "happ-test", 
             try p.initialBackupIfNeeded()
             p.cliBackupIfNeeded()
             try p.restore(a)
-            let cliOk = try ClaudeCLI.restore(account: a, profileDir: p.profileDir(a))
+            let cliRes = try ClaudeCLI.restoreDetailed(account: a, profileDir: p.profileDir(a))
             p.store.activeId = a.id; p.save()
-            print("restored:", a.name, cliOk ? "(desktop + CLI)" : "(desktop; CLI cleared)")
+            switch cliRes {
+            case .restored: print("restored:", a.name, "(desktop + CLI)")
+            case .clearedMissing: print("restored:", a.name, "(desktop; CLI cleared — no saved CLI login)")
+            case .clearedPoisoned(let reason): print("restored:", a.name, "(desktop; CLI cleared — POISONED token refused: \(reason))")
+            }
         default: break
         }
     } catch { print("error:", error.localizedDescription); exit(1) }

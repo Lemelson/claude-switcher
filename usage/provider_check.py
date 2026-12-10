@@ -163,7 +163,7 @@ def check(p, say):
         ok &= bool(cond)
         say(cond, "provider: " + what)
     for f in (check_forecast, check_weeks, check_sessions_drift, check_accounts, check_small, check_attribution,
-              check_encrypted_mtimes, check_claude_scan_coverage):
+              check_companion_saturation, check_encrypted_mtimes, check_claude_scan_coverage):
         try:
             f(p, t)
         except Exception as e:      # a broken check must fail, not stop the others
@@ -313,6 +313,96 @@ def check_claude_scan_coverage(p, t):
               "Claude blocks idle for the affected interval on later passes and keeps earlier covered growth")
         finally:
             con.close()
+
+
+def check_companion_saturation(p, t):
+    """When one window is saturated (e.g. 5h = 100 % and Codex bills Credits), the companion window (7d)
+    stops moving. Those intervals must not poison the companion's rate or create an unspent attribution
+    slush fund."""
+    T = 1796200000
+    r7 = T + SPAN7
+    r5_1 = T + 5 * 3600
+    r5_2 = r5_1 + 5 * 3600
+    # Two clean 7d stretches at $50/100 % (dp=20% for $10 each), then 5h hits 100 % and burns $35 on
+    # Credits while 7d stays flat at 45 %, then 5h resets and 7d moves +5 % on $2.50 local + +10 % Others.
+    smp = [
+        (p.acc, "7d", T, 0.0, r7, "live"),
+        (p.acc, "5h", T, 0.0, r5_1, "live"),
+        (p.acc, "7d", T + 1800, 20.0, r7, "live"),
+        (p.acc, "5h", T + 1800, 40.0, r5_1, "live"),
+        (p.acc, "7d", T + 3600, 40.0, r7, "live"),
+        (p.acc, "5h", T + 3600, 80.0, r5_1, "live"),
+        # 5h hits 100 % at T+4200, stays 100 % until r5_1 while 7d stays at 45 %
+        (p.acc, "7d", T + 4200, 45.0, r7, "live"),
+        (p.acc, "5h", T + 4200, 100.0, r5_1, "live"),
+        (p.acc, "7d", T + 6000, 45.0, r7, "live"),
+        (p.acc, "5h", T + 6000, 100.0, r5_1, "live"),
+        (p.acc, "7d", T + 9000, 45.0, r7, "live"),
+        (p.acc, "5h", T + 9000, 100.0, r5_1, "live"),
+        (p.acc, "7d", T + 12000, 45.0, r7, "live"),
+        (p.acc, "5h", T + 12000, 100.0, r5_1, "live"),
+        # After 5h resets at r5_1: local spends $2.50 (+5 % expected) and Others adds +10 % -> 60 %
+        (p.acc, "7d", r5_1 + 300, 45.0, r7, "live"),
+        (p.acc, "5h", r5_1 + 300, 0.0, r5_2, "live"),
+        (p.acc, "7d", r5_1 + 1200, 60.0, r7, "live"),
+        (p.acc, "5h", r5_1 + 1200, 30.0, r5_2, "live"),
+    ]
+    def ev(ts, usd):
+        return {"ts": ts, "model": "m", "priceAs": "m", "usd": usd, "qusd": usd, "calls": 1, "priced": True,
+                "input": 1, "cacheRead": 0, "cacheWrite": 0, "output": 1, "day": "2026-12-03"}
+
+    evs = [
+        ev(T + 900, 10.0),
+        ev(T + 2700, 10.0),
+        ev(T + 3900, 2.5),
+        # Credit-billed calls during 5h == 100 %: three $12 chunks that do NOT move 7d
+        ev(T + 5000, 12.0),
+        ev(T + 8000, 12.0),
+        ev(T + 11000, 12.0),
+        # Post-reset local call ($2.50 -> 5 % at $50/100 %; the remaining 10 % must stay Others!)
+        ev(r5_1 + 600, 2.5),
+    ]
+    con = _mem(samples=smp)
+    try:
+        info = qp.build_common(p, con, r5_1 + 1200, evs, {})
+        r7_est = info["rates"].get("7d")
+        t(r7_est and abs(r7_est["quotaUsdPer100"] - 50.0) < 0.5 and r7_est["pairsUsed"] == 2,
+          f"companion saturation: 5h=100 % credit stretches skipped, 7d rate stays $50/100 % ({r7_est})")
+        sp7 = info["windows"]["7d"]["split"]
+        t(abs(sp7["youPct"] - 50.0) < 0.2 and abs(sp7["othersPct"] - 10.0) < 0.2 and sp7["unknownPct"] == 0,
+          f"companion saturation: credit spend does not mask later Others ({sp7})")
+        # Symmetric check: 7d = 100 % freezes 5h -> 5h stretches skip that span
+        r5_3 = r5_2 + 5 * 3600
+        sym = _mem(samples=[
+            (p.acc, "5h", T, 0.0, r5_1, "live"),
+            (p.acc, "7d", T, 100.0, r7, "live"),
+            (p.acc, "5h", T + 1800, 0.0, r5_1, "live"),
+            (p.acc, "7d", T + 1800, 100.0, r7, "live"),
+            (p.acc, "5h", r7 + 600, 0.0, r5_3, "live"),
+            (p.acc, "7d", r7 + 600, 0.0, r7 + SPAN7, "live"),
+            (p.acc, "5h", r7 + 1800, 40.0, r5_3, "live"),
+            (p.acc, "7d", r7 + 1800, 5.0, r7 + SPAN7, "live"),
+        ])
+        try:
+            ms_sym = qp.ModelSpend([ev(T + 900, 5.0), ev(r7 + 1200, 4.0)], 0, "qusd")
+            st5 = qp.stretches(p, sym, ms_sym, "5h", 0)
+            t(len(st5) == 1 and st5[0]["t0"] == r7 + 600 and st5[0]["dp"] == 40.0,
+              f"companion saturation: 7d=100 % credit stretch skipped for 5h ({st5})")
+        finally:
+            sym.close()
+        # Early reset credit ends a 5h saturated span early
+        rc_mem = _mem(samples=[
+            (p.acc, "5h", T, 100.0, r5_1, "live"),
+            (p.acc, "5h", T + 600, 100.0, r5_1, "live"),
+            (p.acc, "5h", T + 3600, 5.0, r5_2, "live"),
+        ])
+        try:
+            spans = qp.saturated_spans(rc_mem, p.acc, "5h", T, resets=[T + 1200])
+            t(spans == [(T, T + 1200)], f"companion saturation: reset credit ends span early ({spans})")
+        finally:
+            rc_mem.close()
+    finally:
+        con.close()
 
 
 def check_split_shape(w, say):

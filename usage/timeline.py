@@ -248,8 +248,9 @@ def _validate_cache(provider, cache, now):
     return cache
 
 
-def publish(con, state, now, inputs, *, codex_only=False, claude_complete=True):
+def publish(con, state, now, inputs, *, codex_only=False, only_provider=None, claude_complete=True):
     """Refresh provider inputs independently. A failed provider can keep its last good input."""
+    only = "codex" if codex_only else only_provider
     try:
         caches = {}
         with con:
@@ -257,7 +258,7 @@ def publish(con, state, now, inputs, *, codex_only=False, claude_complete=True):
                 key = f"timeline_provider:{provider}"
                 try:
                     fresh = inputs.get(provider)
-                    if provider == "claude" and not codex_only:
+                    if provider == "claude" and not only:
                         fresh = claude_input(con, state.get("accounts", []), now, claude_complete)
                     if fresh is not None:
                         cache = _validate_cache(provider, fresh, now)
@@ -270,7 +271,7 @@ def publish(con, state, now, inputs, *, codex_only=False, claude_complete=True):
                     cache = _validate_cache(provider, core.kv_get(con, key), now)
                 except (ValueError, TypeError, KeyError):
                     continue
-                caches[provider] = _with_partial(cache, now, rebuild_failed=not codex_only or provider == "codex")
+                caches[provider] = _with_partial(cache, now, rebuild_failed=not only or provider == only)
             state["overviewTimeline"] = overview(caches, now)
     except Exception as exc:
         state["overviewTimeline"] = {"error": f"timeline-failed:{type(exc).__name__}"}

@@ -44,10 +44,15 @@ codesign --force --sign - "$APP"
 if [[ "${1:-}" == "--install" ]]; then
   mkdir -p ~/Applications
   pkill -x ClaudeSwitcher 2>/dev/null || true
+  for _ in 1 2 3 4 5; do
+    pgrep -x ClaudeSwitcher >/dev/null 2>&1 || break
+    sleep 0.15
+  done
   rm -rf ~/Applications/"Claude Switcher.app"
   cp -R "$APP" ~/Applications/
   /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f ~/Applications/"Claude Switcher.app" || true
   mdimport ~/Applications/"Claude Switcher.app" 2>/dev/null || true
+  sleep 0.25
   env -i HOME="$HOME" USER="$USER" LOGNAME="$LOGNAME" PATH="/usr/bin:/bin:/usr/sbin:/sbin" \
     /usr/bin/open ~/Applications/"Claude Switcher.app"
   echo "Installed: ~/Applications/Claude Switcher.app"

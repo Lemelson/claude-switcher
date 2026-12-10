@@ -309,10 +309,24 @@ def build(con, now, home=GEMINI_HOME, cache_path=SCAN_CACHE, *, timeline_inputs=
         "notCounted": "encrypted .pb conversations, deleted conversations, Tab completions, other devices",
         "scanCached": scan_info["cached"], "scanRescannedFiles": scan_info["rescanned"], "scanMs": scan_info["ms"],
     }
+    try:
+        import antigravity_accounts as aga
+        acc_blocks, unattr_block, tl_accounts, unattr_events = aga.blocks(con, now, events, stats, complete)
+        if acc_blocks:
+            info["accounts"] = acc_blocks
+            if unattr_block:
+                info["unattributed"] = unattr_block
+    except Exception:
+        acc_blocks, tl_accounts, unattr_events = [], [], []
     if timeline_inputs is not None:
         from timeline import account_input, event_spend, provider_input
-        entry = account_input("antigravity", {**info, "active": True}, intervals, event_spend(events), now)
-        timeline_inputs["antigravity"] = provider_input(now, [entry], partial=not complete)
+        if tl_accounts:
+            timeline_inputs["antigravity"] = provider_input(
+                now, tl_accounts, event_spend(unattr_events), partial=not complete
+            )
+        else:
+            entry = account_input("antigravity", {**info, "active": True}, intervals, event_spend(events), now)
+            timeline_inputs["antigravity"] = provider_input(now, [entry], partial=not complete)
     return info
 
 

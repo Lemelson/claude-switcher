@@ -39,6 +39,10 @@ Written 25 November 2026 for the Codex page of the CodexBar panel. Producer: `us
   - Section "Plan start": plan readings count for the account whose window they report. A kept `planSince` that the account's own readings no longer give, and that is not older than the first reading another account served in its logs, is dropped (once, on the first pass of this version for the Pro 5x account above).
   - New `coverage.servedByOtherAccount` and `coverage.unlabelledAssigned`: `{"calls", "usd"}` over the last 180 days, calls taken from the account their log names, and calls of logs that name none given to an account.
 
+- 2026-12-07, companion-window saturation (Credits overflow). Keys added, none renamed or removed; values change:
+  - Why: on a ChatGPT account with Credits, when `5h` reaches 100 % (saturated), Codex keeps running on Credits while `7d` stays frozen (`dp = 0 %`), and symmetrically `5h` freezes when `7d` reaches 100 %. On 05.12.2026 a 4.5-hour session burned ~990 credits (~$59 API / $41 quota $) while `7d` stayed at 55 %; `quota_provider.stretches()` produced three `dp = 0 %` stretches that agreed with each other, dropped all 10 normal stretches, and pushed Lemelson's 7d rate to $1 925/100 %, collapsing `You` from 67 % to 5 % and dumping 72 % into `Others`.
+  - Fix (`quota_provider.saturated_spans`, `_overlaps_sat`, `_exclude_spans`): `stretches()` (and `drift()`) skip stretches touching a saturated companion window (`>= 99.5 %`), and `split_attrib`, `apiMix` and `sinceMeasure` for each window exclude calls during the companion window's saturated spans so credit-billed calls neither distort rates nor form an unspent attribution slush fund.
+
 ## Rules
 
 - `state["codex"]` is one object next to `state["accounts"]` and `state["antigravity"]`. `schema` stays 4.
