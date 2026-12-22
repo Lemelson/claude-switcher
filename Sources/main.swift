@@ -2583,6 +2583,165 @@ enum CodexAccounts {
             }
         }
     }
+
+    // --- Adding an account: the same steps as CodexBar's "Add Account" (ManagedCodexAccountService)
+
+    static var loginBinary: String? {
+        BrowserSignIn.findBinary("CLAUDE_SWITCHER_CODEX_BIN", [
+            "/opt/homebrew/bin/codex", "/usr/local/bin/codex", home.appendingPathComponent(".local/bin/codex").path,
+            "/Applications/ChatGPT.app/Contents/Resources/codex",
+        ])
+    }
+
+    /// `codex login` in a new home inside CodexBar's folder. A plain `codex login` would overwrite the account
+    /// in ~/.codex/auth.json; this one leaves it alone.
+    @MainActor
+    static func signIn(_ session: BrowserSignIn, binary: String) async throws -> (key: String, isNew: Bool) {
+        let newHome = managedHomes.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: newHome, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        do {
+            let r = try await session.run(binary, ["login"], env: ["CODEX_HOME": newHome.path])
+            guard r.rc == 0 else { throw SwitchError.message(BrowserSignIn.reason(r.output)) }
+            return try addManaged(home: newHome)
+        } catch {
+            try? fm.removeItem(at: newHome)
+            throw error
+        }
+    }
+
+    /// Adds the login in `newHome` to CodexBar's list, or replaces the saved login of the same account.
+    /// Records are edited as plain JSON, so fields this app does not know survive.
+    static func addManaged(home newHome: URL) throws -> (key: String, isNew: Bool) {
+        let auth = newHome.appendingPathComponent("auth.json")
+        guard let ident = identity(authFile: auth), let email = ident.email, let authData = try? Data(contentsOf: auth) else {
+            throw SwitchError.message(L("The sign-in finished, but Codex did not say which account it is.",
+                                        "Вход завершён, но Codex не сообщил, что это за аккаунт."))
+        }
+        if let err = identityIntegrityError(authFile: auth) { throw SwitchError.message(err) }
+        return try withManagedLock {
+            var root: [String: Any] = ["version": 3, "accounts": [[String: Any]]()]
+            if fm.fileExists(atPath: managedFile.path) {
+                guard let obj = try? JSONSerialization.jsonObject(with: Data(contentsOf: managedFile)) as? [String: Any],
+                      let v = obj["version"] as? Int, (1...3).contains(v), obj["accounts"] is [[String: Any]] else {
+                    throw SwitchError.message(L("CodexBar's account list has an unknown format, so it was left as it is.",
+                                                "Список аккаунтов CodexBar в незнакомом формате, поэтому он не изменён."))
+                }
+                root = obj
+            }
+            var list = root["accounts"] as? [[String: Any]] ?? []
+            let now = Date().timeIntervalSince1970
+            let i = list.firstIndex {
+                norm($0["email"]) == email && (norm($0["workspaceAccountID"]) ?? norm($0["providerAccountID"])) == ident.id
+            }
+            var rec = i.map { list[$0] } ?? ["id": UUID().uuidString, "createdAt": now]
+            let oldHome = rec["managedHomePath"] as? String
+            rec["email"] = email
+            rec["managedHomePath"] = newHome.path
+            rec["authFingerprint"] = SHA256.hash(data: authData).map { String(format: "%02x", $0) }.joined()
+            rec["updatedAt"] = now
+            rec["lastAuthenticatedAt"] = now
+            if let id = ident.id { rec["providerAccountID"] = id; rec["workspaceAccountID"] = id }
+            if let i { list[i] = rec } else { list.append(rec) }
+            root["accounts"] = list
+            let data = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+            try data.write(to: managedFile, options: .atomic)
+            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: managedFile.path)
+            // the login just replaced: only a folder inside CodexBar's own, and only if no other record uses it
+            if let oldHome, oldHome != newHome.path, !list.contains(where: { $0["managedHomePath"] as? String == oldHome }),
+               URL(fileURLWithPath: oldHome).resolvingSymlinksInPath().path.hasPrefix(managedHomes.resolvingSymlinksInPath().path + "/") {
+                try? fm.removeItem(atPath: oldHome)
+            }
+            return (ident.id ?? "email:\(email)", i == nil)
+        }
+    }
+
+    /// CodexBar takes the same lock file for every change of its list.
+    private static func withManagedLock<T>(_ body: () throws -> T) throws -> T {
+        try fm.createDirectory(at: codexBarDir, withIntermediateDirectories: true)
+        let fd = open(managedFile.path + ".lock", O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw SwitchError.message(L("Could not lock CodexBar's account list.", "Не удалось заблокировать список аккаунтов CodexBar.")) }
+        defer { close(fd) }
+        var tries = 0
+        while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            tries += 1
+            guard tries < 30 else { throw SwitchError.message(L("CodexBar is changing its account list. Try again.", "CodexBar сейчас меняет список аккаунтов. Попробуйте ещё раз.")) }
+            usleep(100_000)
+        }
+        return try body()
+    }
+}
+
+// MARK: - Browser sign-in with a provider's own CLI
+
+/// One run of `codex login` / `agy login`: the CLI opens the browser and waits for the person to finish there.
+/// Each run gets a private temporary folder, so the login in use now is never read, replaced or signed out.
+@MainActor
+final class BrowserSignIn {
+    let provider: String
+    /// In the switcher's own folder, so a self-test never clears the folder of a real sign-in.
+    let workDir = storeDir.appendingPathComponent("sign-in")
+    private(set) var cancelled = false
+    private(set) var timedOut = false
+    private let process = Process()
+
+    init(provider: String) throws {
+        self.provider = provider
+        cleanUp()  // what a crash or a forced quit left behind; only one sign-in runs at a time
+        try fm.createDirectory(at: workDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    }
+
+    func cleanUp() { try? fm.removeItem(at: workDir) }
+
+    nonisolated static func findBinary(_ override: String, _ candidates: [String]) -> String? {
+        if let p = ProcessInfo.processInfo.environment[override] { return fm.isExecutableFile(atPath: p) ? p : nil }
+        return candidates.first { fm.isExecutableFile(atPath: $0) }
+    }
+
+    /// Exit code and what the CLI printed. The output goes to a file: a pipe would stay open for as long as any
+    /// helper the CLI leaves running.
+    func run(_ path: String, _ args: [String], env extra: [String: String], timeout: TimeInterval = 600) async throws -> (rc: Int32, output: String) {
+        let out = workDir.appendingPathComponent("login.log")
+        fm.createFile(atPath: out.path, contents: nil, attributes: [.posixPermissions: 0o600])
+        let handle = try FileHandle(forWritingTo: out)
+        defer { try? handle.close() }
+        var env = ["HOME": home.path, "USER": NSUserName(), "LOGNAME": NSUserName(), "TMPDIR": NSTemporaryDirectory(), "LANG": "en_US.UTF-8",
+                   "PATH": "\(URL(fileURLWithPath: path).deletingLastPathComponent().path):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"]
+        env.merge(extra) { $1 }
+        process.executableURL = URL(fileURLWithPath: path)
+        process.arguments = args
+        process.environment = env
+        process.currentDirectoryURL = workDir
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = handle; process.standardError = handle
+        let watchdog = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated { self?.timedOut = true; self?.stop() }
+        }
+        let rc: Int32 = try await withCheckedThrowingContinuation { cont in
+            process.terminationHandler = { cont.resume(returning: $0.terminationStatus) }
+            do { try process.run() } catch { process.terminationHandler = nil; cont.resume(throwing: error); return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeout, execute: watchdog)
+        }
+        watchdog.cancel()
+        return (rc, (try? String(contentsOf: out, encoding: .utf8)) ?? "")
+    }
+
+    func cancel() { cancelled = true; stop() }
+
+    private func stop() {
+        guard process.isRunning else { return }
+        process.terminate()
+        let pid = process.processIdentifier
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            MainActor.assumeIsolated { if self?.process.isRunning == true { kill(pid, SIGKILL) } }
+        }
+    }
+
+    /// The CLI's last words without the sign-in link, for an alert.
+    static func reason(_ output: String) -> String {
+        let lines = output.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && !$0.contains("://") }
+        return String((lines.last ?? "").prefix(300))
+    }
 }
 
 // MARK: - Controlling Antigravity.app
@@ -2686,6 +2845,8 @@ enum AntigravityAccounts {
     static let goKeyringPrefix = "go-keyring-base64:"
     static let fakeLiveKeychainKey = "__antigravity_live__"
     static let consumerClientID = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
+    /// A refresh token works only with the client that issued it; `agy login` has used the second one since 1.6.
+    static let clientIDs = [consumerClientID, "884354919052-36trc1jjb3tguiac32ov6cod268c5blh.apps.googleusercontent.com"]
     static let tokenURL = URL(string: "https://oauth2.googleapis.com/token")!
     static let userInfoURL = URL(string: "https://www.googleapis.com/oauth2/v2/userinfo")!
     static let loadCodeAssistURL = URL(string: "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist")!
@@ -3025,7 +3186,8 @@ enum AntigravityAccounts {
 
     /// Exchanges a Google OAuth refresh token directly with oauth2.googleapis.com, fetches user email
     /// and Antigravity plan tier directly from Google, and builds the exact `agy`-compatible JSON payload.
-    static func exchangeRefreshToken(_ rawToken: String) async throws -> ExchangeResult {
+    /// `base`: the saved payload being refreshed; its other fields (how the account signed in) are kept.
+    static func exchangeRefreshToken(_ rawToken: String, base: [String: Any]? = nil) async throws -> ExchangeResult {
         let rt = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !rt.isEmpty else {
             throw SwitchError.message(L("Refresh token is empty.", "Токен обновления пустой."))
@@ -3036,41 +3198,41 @@ enum AntigravityAccounts {
                                         "Не удалось найти OAuth-клиент Antigravity в установленных agy / Antigravity.app."))
         }
 
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 15
-        cfg.timeoutIntervalForResource = 20
-        let session = URLSession(configuration: cfg)
+        let session = googleSession()
         defer { session.invalidateAndCancel() }
 
         var tokenBody: [String: Any]?
         var lastError = "OAuth exchange failed"
 
-        for sec in secrets {
-            var req = URLRequest(url: tokenURL)
-            req.httpMethod = "POST"
-            req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-            req.setValue(oauthUserAgent, forHTTPHeaderField: "User-Agent")
-            req.httpBody = formEncoded([
-                ("client_id", consumerClientID),
-                ("client_secret", sec),
-                ("refresh_token", rt),
-                ("grant_type", "refresh_token"),
-            ])
-            let (data, resp) = try await session.data(for: req)
-            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
-            if code >= 200 && code < 300, (obj["access_token"] as? String)?.isEmpty == false {
-                rememberClientSecret(sec)
-                tokenBody = obj
+        clients: for client in clientIDs {
+            for sec in secrets {
+                var req = URLRequest(url: tokenURL)
+                req.httpMethod = "POST"
+                req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+                req.setValue(oauthUserAgent, forHTTPHeaderField: "User-Agent")
+                req.httpBody = formEncoded([
+                    ("client_id", client),
+                    ("client_secret", sec),
+                    ("refresh_token", rt),
+                    ("grant_type", "refresh_token"),
+                ])
+                let (data, resp) = try await session.data(for: req)
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+                if code >= 200 && code < 300, (obj["access_token"] as? String)?.isEmpty == false {
+                    rememberClientSecret(sec)
+                    tokenBody = obj
+                    break clients
+                }
+                let errCode = (obj["error"] as? String) ?? ""
+                if errCode == "invalid_client" { continue }  // the secret of another client
+                // Google knew the client and refused the token: it is dead, or it belongs to the other client.
+                // invalid_grant stays the reported reason whichever client said it.
+                if !lastError.contains("invalid_grant") {
+                    lastError = "HTTP \(code): \(errCode) \((obj["error_description"] as? String) ?? "")".trimmingCharacters(in: .whitespaces)
+                }
                 break
             }
-            let errCode = (obj["error"] as? String) ?? ""
-            let errDesc = (obj["error_description"] as? String) ?? ""
-            lastError = "HTTP \(code): \(errCode) \(errDesc)".trimmingCharacters(in: .whitespaces)
-            if errCode == "invalid_client" { continue }
-            // Non-client error (e.g. invalid_grant) means the client matched and Google rejected the token itself.
-            rememberClientSecret(sec)
-            break
         }
 
         guard let tok = tokenBody,
@@ -3084,62 +3246,119 @@ enum AntigravityAccounts {
         let scope = (tok["scope"] as? String) ?? ""
         let hasAicode = scope.isEmpty || scope.split(separator: " ").contains { $0.lowercased() == "https://www.googleapis.com/auth/aicode" }
 
-        // 1. Resolve email via userinfo (or id_token fallback)
-        var email: String? = (tok["id_token"] as? String).flatMap { CodexAccounts.norm(CodexAccounts.jwtClaims($0)["email"]) }
-        var uReq = URLRequest(url: userInfoURL)
-        uReq.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-        if let (uData, uResp) = try? await session.data(for: uReq),
-           (uResp as? HTTPURLResponse)?.statusCode == 200,
-           let uObj = try? JSONSerialization.jsonObject(with: uData) as? [String: Any],
-           let uEmail = CodexAccounts.norm(uObj["email"]) {
-            email = uEmail
-        }
-        guard let resolvedEmail = email else {
+        // 1. Email via userinfo, else the id_token, else the payload being refreshed
+        let idTokenEmail = (tok["id_token"] as? String).flatMap { CodexAccounts.norm(CodexAccounts.jwtClaims($0)["email"]) }
+        guard let resolvedEmail = await fetchEmail(session, accessToken) ?? idTokenEmail ?? CodexAccounts.norm(base?["id_token_email"]) else {
             throw SwitchError.message(L("Google returned a token, but the account email could not be determined.",
                                         "Google принял токен, но не удалось определить email аккаунта."))
         }
 
         // 2. Detect plan via loadCodeAssist (best-effort)
-        var planName: String? = nil
-        var lReq = URLRequest(url: loadCodeAssistURL)
-        lReq.httpMethod = "POST"
-        lReq.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-        lReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        lReq.setValue(cloudCodeUserAgent, forHTTPHeaderField: "User-Agent")
-        lReq.httpBody = try? JSONSerialization.data(withJSONObject: [
-            "metadata": ["ideType": "ANTIGRAVITY", "platform": "PLATFORM_UNSPECIFIED", "pluginType": "GEMINI"],
-        ])
-        if let (lData, lResp) = try? await session.data(for: lReq),
-           (lResp as? HTTPURLResponse)?.statusCode == 200,
-           let lc = try? JSONSerialization.jsonObject(with: lData) as? [String: Any] {
-            let paid = lc["paidTier"] as? [String: Any]
-            let cur = lc["currentTier"] as? [String: Any]
-            planName = normalizePlanName(
-                paidId: paid?["id"] as? String,
-                paidName: paid?["name"] as? String,
-                curId: cur?["id"] as? String,
-                curName: cur?["name"] as? String
-            )
-        }
+        let planName = await fetchPlan(session, accessToken)
 
         // 3. Build native `agy`-compatible Keychain JSON (compact, under `security -i` line buffer)
         let expiryFmt = ISO8601DateFormatter()
         expiryFmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let expiryStr = expiryFmt.string(from: Date().addingTimeInterval(TimeInterval(expiresIn)))
-        let payload: [String: Any] = [
-            "token": [
-                "access_token": accessToken,
-                "token_type": (tok["token_type"] as? String) ?? "Bearer",
-                "refresh_token": effectiveRT,
-                "expiry": expiryStr,
-                "expires_in": expiresIn,
-            ],
-            "auth_method": "consumer",
-            "id_token_email": resolvedEmail,
-        ]
+        var payload = base ?? ["auth_method": "consumer"]
+        payload["token"] = [
+            "access_token": accessToken,
+            "token_type": (tok["token_type"] as? String) ?? "Bearer",
+            "refresh_token": effectiveRT,
+            "expiry": expiryStr,
+            "expires_in": expiresIn,
+        ] as [String: Any]
+        payload["id_token"] = nil  // of the old access token
+        payload["id_token_email"] = resolvedEmail
         let payloadData = try JSONSerialization.data(withJSONObject: payload, options: [.withoutEscapingSlashes])
         let payloadJson = String(decoding: payloadData, as: UTF8.self)
         return ExchangeResult(email: resolvedEmail, planName: planName, payloadJson: payloadJson, hasAicodeScope: hasAicode)
+    }
+
+    private static func googleSession() -> URLSession {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 15
+        cfg.timeoutIntervalForResource = 20
+        return URLSession(configuration: cfg)
+    }
+
+    private static func fetchEmail(_ session: URLSession, _ accessToken: String) async -> String? {
+        var req = URLRequest(url: userInfoURL)
+        req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        guard let (data, resp) = try? await session.data(for: req), (resp as? HTTPURLResponse)?.statusCode == 200,
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        return CodexAccounts.norm(obj["email"])
+    }
+
+    private static func fetchPlan(_ session: URLSession, _ accessToken: String) async -> String? {
+        var req = URLRequest(url: loadCodeAssistURL)
+        req.httpMethod = "POST"
+        req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(cloudCodeUserAgent, forHTTPHeaderField: "User-Agent")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "metadata": ["ideType": "ANTIGRAVITY", "platform": "PLATFORM_UNSPECIFIED", "pluginType": "GEMINI"],
+        ])
+        guard let (data, resp) = try? await session.data(for: req), (resp as? HTTPURLResponse)?.statusCode == 200,
+              let lc = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        let paid = lc["paidTier"] as? [String: Any]
+        let cur = lc["currentTier"] as? [String: Any]
+        return normalizePlanName(paidId: paid?["id"] as? String, paidName: paid?["name"] as? String,
+                                 curId: cur?["id"] as? String, curName: cur?["name"] as? String)
+    }
+
+    // --- Adding an account with `agy login`
+
+    static var loginBinary: String? {
+        BrowserSignIn.findBinary("CLAUDE_SWITCHER_AGY_BIN", [
+            home.appendingPathComponent(".local/bin/agy").path, "/opt/homebrew/bin/agy", "/usr/local/bin/agy",
+        ])
+    }
+
+    /// `agy login` with a home folder and a Keychain of its own: `agy` keeps one login per Mac, and signing in the
+    /// usual way would replace the account Antigravity and T3 Code use now. macOS finds the login Keychain through
+    /// HOME, so the new login lands in the temporary one, is read from there, and the Keychain is deleted.
+    @MainActor
+    static func signIn(_ session: BrowserSignIn, binary: String) async throws -> ParsedPayload {
+        let tmpHome = session.workDir.appendingPathComponent("home")
+        let chain = tmpHome.appendingPathComponent("Library/Keychains/login.keychain-db").path
+        for d in ["Library/Keychains", "Library/Preferences"] {
+            try fm.createDirectory(at: tmpHome.appendingPathComponent(d), withIntermediateDirectories: true)
+        }
+        func security(_ args: [String]) -> (Int32, String) {
+            Happ.run("/usr/bin/env", ["HOME=\(tmpHome.path)", "/usr/bin/security"] + args)
+        }
+        // Without a default Keychain macOS would put a "Keychain Not Found" window on the screen, so no Keychain, no sign-in.
+        for step in [["create-keychain", "-p", UUID().uuidString, chain], ["set-keychain-settings", chain],
+                     ["list-keychains", "-d", "user", "-s", chain], ["default-keychain", "-d", "user", "-s", chain]] {
+            let (rc, _) = security(step)
+            guard rc == 0 else {
+                throw SwitchError.message(L("Could not prepare a temporary Keychain (\(step[0]), code \(rc)).",
+                                            "Не удалось подготовить временную связку ключей (\(step[0]), код \(rc))."))
+            }
+        }
+        defer { _ = security(["delete-keychain", chain]) }
+        let r = try await session.run(binary, ["login"], env: ["HOME": tmpHome.path])
+        guard r.rc == 0 else { throw SwitchError.message(BrowserSignIn.reason(r.output)) }
+        let (rc, raw) = security(["find-generic-password", "-s", liveKeychainService, "-a", liveKeychainAccount, "-w"])
+        let inFile = fallbackFiles.lazy.compactMap {  // where agy keeps the login when the Keychain refuses it
+            try? String(contentsOf: tmpHome.appendingPathComponent(".gemini/" + $0.path.dropFirst(geminiDir.path.count + 1)), encoding: .utf8)
+        }.first
+        guard let payload = (rc == 0 ? parsePayload(raw) : nil) ?? inFile.flatMap(parsePayload), payload.hasToken else {
+            throw SwitchError.message(L("The sign-in finished, but Antigravity did not save a login.",
+                                        "Вход завершён, но Antigravity не сохранил данные входа."))
+        }
+        return payload
+    }
+
+    /// The account and plan of a login, asked from Google when the payload does not name them.
+    static func describe(_ payload: ParsedPayload) async -> (email: String?, plan: String?) {
+        guard !fakeClaude, let token = payload.accessToken, !token.isEmpty else { return (payload.email, nil) }
+        let session = googleSession()
+        defer { session.invalidateAndCancel() }
+        var email = payload.email
+        if email == nil { email = await fetchEmail(session, token) }
+        return (email, await fetchPlan(session, token))
     }
 
     static func defaultDisplayName(for email: String) -> String {
@@ -3182,24 +3401,20 @@ enum AntigravityAccounts {
             throw SwitchError.message(L("Current Antigravity Keychain entry is invalid (\(err)).",
                                         "Текущая запись Antigravity в связке ключей некорректна (\(err))."))
         }
-        let trimmedName = name?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let idx = profiles.store.antigravityAccounts.firstIndex(where: { $0.email.lowercased() == email }) {
-            if let trimmedName, !trimmedName.isEmpty { profiles.store.antigravityAccounts[idx].name = trimmedName }
-            if let planName, !planName.isEmpty { profiles.store.antigravityAccounts[idx].planName = planName }
-            profiles.store.antigravityAccounts[idx].savedAt = Date()
-            try writeStoredPayloadJson(live.jsonString, for: profiles.store.antigravityAccounts[idx])
-            profiles.save()
-            return profiles.store.antigravityAccounts[idx]
-        }
-        let account = AntigravityAccount(
-            id: UUID().uuidString,
-            name: (trimmedName?.isEmpty == false ? trimmedName! : defaultDisplayName(for: email)),
-            email: email,
-            planName: planName,
-            savedAt: Date()
-        )
-        try writeStoredPayloadJson(live.jsonString, for: account)
-        profiles.store.antigravityAccounts.append(account)
+        return try save(live.jsonString, email: email, name: name, planName: planName, in: profiles)
+    }
+
+    /// Saves a login under its e-mail: a new account, or fresh credentials for the one already in the list.
+    static func save(_ payloadJson: String, email: String, name: String?, planName: String?, in profiles: Profiles) throws -> AntigravityAccount {
+        let name = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let idx = profiles.store.antigravityAccounts.firstIndex { $0.email.lowercased() == email }
+        var account = idx.map { profiles.store.antigravityAccounts[$0] }
+            ?? AntigravityAccount(id: UUID().uuidString, name: defaultDisplayName(for: email), email: email)
+        if !name.isEmpty { account.name = name }
+        if let planName, !planName.isEmpty { account.planName = planName }
+        account.savedAt = Date()
+        try writeStoredPayloadJson(payloadJson, for: account)
+        if let idx { profiles.store.antigravityAccounts[idx] = account } else { profiles.store.antigravityAccounts.append(account) }
         profiles.save()
         return account
     }
@@ -3208,26 +3423,7 @@ enum AntigravityAccounts {
     @discardableResult
     static func addByRefreshToken(_ refreshToken: String, name: String?, in profiles: Profiles) async throws -> (account: AntigravityAccount, hasAicodeScope: Bool) {
         let ex = try await exchangeRefreshToken(refreshToken)
-        let trimmedName = name?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let idx = profiles.store.antigravityAccounts.firstIndex(where: { $0.email.lowercased() == ex.email }) {
-            if let trimmedName, !trimmedName.isEmpty { profiles.store.antigravityAccounts[idx].name = trimmedName }
-            if let p = ex.planName { profiles.store.antigravityAccounts[idx].planName = p }
-            profiles.store.antigravityAccounts[idx].savedAt = Date()
-            try writeStoredPayloadJson(ex.payloadJson, for: profiles.store.antigravityAccounts[idx])
-            profiles.save()
-            return (profiles.store.antigravityAccounts[idx], ex.hasAicodeScope)
-        }
-        let account = AntigravityAccount(
-            id: UUID().uuidString,
-            name: (trimmedName?.isEmpty == false ? trimmedName! : defaultDisplayName(for: ex.email)),
-            email: ex.email,
-            planName: ex.planName,
-            savedAt: Date()
-        )
-        try writeStoredPayloadJson(ex.payloadJson, for: account)
-        profiles.store.antigravityAccounts.append(account)
-        profiles.save()
-        return (account, ex.hasAicodeScope)
+        return (try save(ex.payloadJson, email: ex.email, name: name, planName: ex.planName, in: profiles), ex.hasAicodeScope)
     }
 
     static func discover(in profiles: Profiles) -> [DiscoveredAntigravityAccount] {
@@ -3275,6 +3471,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let profiles = Profiles()
     var statusItem: NSStatusItem!
     var busy = false
+    /// The Codex or Antigravity sign-in now waiting for the browser.
+    var signIn: BrowserSignIn?
     var suppressLaunchPromptUntil = Date.distantPast
     var suppressT3LaunchPromptUntil = Date.distantPast
     var managedClaudeLaunchPids = Set<pid_t>()
@@ -3509,9 +3707,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if curUuid != nil && current == nil {
             add(menu, L("Save current account…", "Сохранить текущий аккаунт…"), #selector(addCurrentAccountAction))
         }
-        add(menu, L("Sign in to a new account…", "Войти в новый аккаунт…"), #selector(addNewAccount))
-        add(menu, L("Sign in to a new account via ClaudeVPN…", "Войти в новый аккаунт через ClaudeVPN…"), #selector(addNewAccountViaHapp)).isEnabled = !busy && Happ.installed
-        add(menu, L("Add Antigravity account by token…", "Добавить Antigravity по токену…"), #selector(addAntigravityByTokenAction))
+        if let s = signIn {
+            add(menu, L("Cancel \(s.provider) sign-in (waiting for the browser)", "Отменить вход в \(s.provider) (жду браузер)"), #selector(cancelSignIn)).isEnabled = true
+        } else {
+            let signInItem = NSMenuItem(title: L("Sign in to a new account", "Войти в новый аккаунт"), action: nil, keyEquivalent: "")
+            let sub = NSMenu()
+            sub.autoenablesItems = false
+            add(sub, "Claude…", #selector(addNewAccount)).toolTip = L("Claude restarts on its sign-in screen", "Claude перезапустится на экране входа")
+            add(sub, L("Claude via ClaudeVPN…", "Claude через ClaudeVPN…"), #selector(addNewAccountViaHapp)).isEnabled = !busy && Happ.installed
+            sub.addItem(.separator())
+            add(sub, "Codex…", #selector(addCodexAccountAction)).toolTip = L("Sign in with ChatGPT in the browser", "Вход через ChatGPT в браузере")
+            sub.addItem(.separator())
+            add(sub, "Antigravity…", #selector(addAntigravityAccountAction)).toolTip = L("Sign in with Google in the browser", "Вход через Google в браузере")
+            add(sub, L("Antigravity by token…", "Antigravity по токену…"), #selector(addAntigravityByTokenAction))
+            signInItem.submenu = sub; menu.addItem(signInItem)
+        }
 
         if !profiles.store.accounts.isEmpty || !profiles.store.antigravityAccounts.isEmpty {
             let manage = NSMenuItem(title: L("Manage accounts", "Управление"), action: nil, keyEquivalent: "")
@@ -3768,7 +3978,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let needsRefresh = !fakeClaude && (stored.expiryDate.map { $0.timeIntervalSinceNow <= 120 } ?? true)
         if needsRefresh, let rt = stored.refreshToken, !rt.isEmpty {
             do {
-                let ex = try await AntigravityAccounts.exchangeRefreshToken(rt)
+                let ex = try await AntigravityAccounts.exchangeRefreshToken(rt, base: stored.object)
                 guard ex.email.lowercased() == target.email.lowercased() else {
                     Log.write("ERROR antigravity switch aborted: refreshed token email mismatch for \(target.stateUuid)")
                     alert(L("Antigravity token mismatch", "Несоответствие токена Antigravity"),
@@ -3881,6 +4091,89 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         Log.write("antigravity switch: “\(target.displayName)” ready (AntigravityApp \(agWasOpen ? (agLaunchFailed ? "relaunch failed" : "relaunched") : "kept closed"), T3Code \(t3WasOpen ? (t3LaunchFailed ? "relaunch failed" : "relaunched") : "kept closed"))")
     }
+
+    @objc func cancelSignIn() { signIn?.cancel() }
+    @objc func addCodexAccountAction() { Task { await addCodexAccount() } }
+    @objc func addAntigravityAccountAction() { Task { await addAntigravityAccount() } }
+
+    /// Runs one browser sign-in and reports what went wrong; nil when it did not finish. Nothing is switched here,
+    /// so the rest of the menu stays usable while the browser is open.
+    private func browserSignIn<T>(_ provider: String, binary: String?, installHint: String, _ body: (BrowserSignIn, String) async throws -> T) async -> T? {
+        guard signIn == nil else { return nil }
+        let failed = L("Could not sign in to \(provider)", "Не удалось войти в \(provider)")
+        guard let binary else {
+            Log.write("ERROR \(provider) sign-in: CLI not found")
+            alert(failed, installHint)
+            return nil
+        }
+        do {
+            let s = try BrowserSignIn(provider: provider)
+            signIn = s
+            defer { s.cleanUp(); signIn = nil }
+            Log.write("\(provider) sign-in: started (\(binary))")
+            do { return try await body(s, binary) } catch {
+                if s.cancelled { Log.write("\(provider) sign-in: cancelled"); return nil }
+                Log.write("ERROR \(provider) sign-in: \(s.timedOut ? "timed out" : error.localizedDescription)")
+                alert(failed, s.timedOut ? L("The browser sign-in was not finished within 10 minutes.", "Вход в браузере не завершён за 10 минут.")
+                                         : error.localizedDescription)
+            }
+        } catch { alert(failed, error.localizedDescription) }
+        return nil
+    }
+
+    func addCodexAccount() async {
+        guard let added = await browserSignIn("Codex", binary: CodexAccounts.loginBinary,
+                                              installHint: L("The Codex CLI was not found. Install it (brew install codex) and try again.",
+                                                             "Не найден Codex CLI. Установите его (brew install codex) и повторите."),
+                                              { try await CodexAccounts.signIn($0, binary: $1) }),
+              let account = CodexAccounts.discover().first(where: { $0.key == added.key }) else { return }
+        Log.write("codex: \(added.isNew ? "added" : "updated") \(account.stateUuid)")
+        if account.isActive {
+            alert(L("This is the account Codex already uses", "Этот аккаунт уже выбран в Codex"),
+                  L("“\(account.displayName)” is active now. To add another one, choose a different ChatGPT account in the browser.",
+                    "«\(account.displayName)» сейчас активен. Чтобы добавить другой, выберите в браузере другой аккаунт ChatGPT."))
+        } else if offerSwitch(account.displayName, "Codex", isNew: added.isNew) {
+            await switchCodexTo(account)
+        }
+    }
+
+    func addAntigravityAccount() async {
+        guard let payload = await browserSignIn("Antigravity", binary: AntigravityAccounts.loginBinary,
+                                                installHint: L("The Antigravity CLI (agy) was not found. Install it and try again, or add the account by token.",
+                                                               "Не найден Antigravity CLI (agy). Установите его и повторите или добавьте аккаунт по токену."),
+                                                { try await AntigravityAccounts.signIn($0, binary: $1) }) else { return }
+        var (email, plan) = await AntigravityAccounts.describe(payload)
+        if email == nil {
+            email = CodexAccounts.norm(ask(L("Which Google account is this?", "Какой это аккаунт Google?"),
+                                           L("The sign-in worked, but Google did not name the account. Enter its e-mail.",
+                                             "Вход выполнен, но Google не назвал аккаунт. Введите его почту."), defaultValue: ""))
+        }
+        guard let email, email.contains("@") else { Log.write("antigravity: sign-in not saved, no e-mail"); return }
+        do {
+            var obj = payload.object
+            obj["id_token_email"] = email
+            let json = String(decoding: try JSONSerialization.data(withJSONObject: obj, options: [.withoutEscapingSlashes]), as: UTF8.self)
+            let isNew = !profiles.store.antigravityAccounts.contains { $0.email.lowercased() == email }
+            let saved = try AntigravityAccounts.save(json, email: email, name: nil, planName: plan, in: profiles)
+            Log.write("antigravity: \(isNew ? "added" : "updated") \(CodexAccounts.emailUuid(email)) (plan=\(plan ?? "-"))")
+            // Also for the account in use now: the switch puts the new login in place of the old one.
+            guard let account = AntigravityAccounts.discover(in: profiles).first(where: { $0.saved?.id == saved.id }),
+                  offerSwitch(account.displayName, "Antigravity", isNew: isNew) else { return }
+            await switchAntigravityTo(account)
+        } catch {
+            Log.write("ERROR antigravity add account: \(error.localizedDescription)")
+            alert(L("Could not add Antigravity account", "Не удалось добавить аккаунт Antigravity"), error.localizedDescription)
+        }
+    }
+
+    private func offerSwitch(_ name: String, _ provider: String, isNew: Bool) -> Bool {
+        confirm(isNew ? L("\(provider) account added", "Аккаунт \(provider) добавлен") : L("\(provider) sign-in updated", "Вход в \(provider) обновлён"),
+                L("Switch \(provider) to “\(name)” now? You can also do it later from the menu.",
+                  "Переключить \(provider) на «\(name)» сейчас? Это можно сделать и позже из меню."),
+                ok: L("Switch now", "Переключить"), cancel: L("Later", "Позже"))
+    }
+
+    func applicationWillTerminate(_ n: Notification) { signIn?.cancel() }
 
     @objc func addAntigravityByTokenAction() {
         guard !busy else { return }
@@ -4622,9 +4915,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.activate(ignoringOtherApps: true); a.runModal()
     }
 
-    func confirm(_ title: String, _ text: String, ok: String) -> Bool {
+    /// What the self-test answers to `confirm`.
+    var testConfirmAnswer = false
+
+    func confirm(_ title: String, _ text: String, ok: String, cancel: String? = nil) -> Bool {
+        if fakeClaude { lastAlert = title; lastAlertText = text; return testConfirmAnswer }
         let a = NSAlert(); a.messageText = title; a.informativeText = text
-        a.addButton(withTitle: ok); a.addButton(withTitle: L("Cancel", "Отмена"))
+        a.addButton(withTitle: ok); a.addButton(withTitle: cancel ?? L("Cancel", "Отмена"))
         NSApp.activate(ignoringOtherApps: true)
         return a.runModal() == .alertFirstButtonReturn
     }
@@ -5296,6 +5593,7 @@ if args.count >= 2, args[1] == "antigravity-selftest" {
         e["CLAUDE_SWITCHER_CLI_KEYCHAIN_FILE"] = root.appendingPathComponent("keychain.json").path
         e["CLAUDE_SWITCHER_LOG_DIR"] = root.appendingPathComponent("logs").path
         e["CLAUDE_SWITCHER_GEMINI_DIR"] = root.appendingPathComponent("gemini").path
+        e["CLAUDE_SWITCHER_AGY_BIN"] = root.appendingPathComponent("fake-agy").path
         p.environment = e
         try! p.run(); p.waitUntilExit()
         try? fm.removeItem(at: root)
@@ -5349,7 +5647,9 @@ if args.count >= 2, args[1] == "antigravity-selftest" {
         check(menu.items.contains { $0.title == L("Antigravity accounts", "Аккаунты Antigravity") }, "menu has Antigravity header")
         let agItems = menu.items.filter { $0.action == #selector(AppDelegate.pickAntigravityAccount(_:)) }
         check(agItems.count == 2 && agItems[0].state == .on && agItems[1].state == .off, "menu lists both Antigravity accounts with checkmark on active")
-        check(menu.items.contains { $0.action == #selector(AppDelegate.addAntigravityByTokenAction) }, "menu has Add Antigravity by token item")
+        let choices = menu.items.compactMap(\.submenu).flatMap(\.items).map(\.action)
+        check(choices.contains(#selector(AppDelegate.addAntigravityAccountAction)) && choices.contains(#selector(AppDelegate.addAntigravityByTokenAction)),
+              "menu offers Antigravity sign-in in the browser and by token")
 
         // 4. Switch Alpha -> Beta with fake running Antigravity.app & T3 Code
         var events: [String] = []
@@ -5431,6 +5731,37 @@ if args.count >= 2, args[1] == "antigravity-selftest" {
             try! AntigravityAccounts.writeLivePayloadJson(payA)
             try! AntigravityAccounts.writeStoredPayloadJson(payB, for: savedB)
 
+            // 7. "Sign in to a new account → Antigravity" with a fake `agy login`: it saves the login the way agy does
+            // (/usr/bin/security in its own HOME), then in agy's file, then not at all.
+            let agy = URL(fileURLWithPath: env["CLAUDE_SWITCHER_AGY_BIN"]!)
+            func fakeAgy(_ save: String) {
+                try! "#!/bin/sh\n[ \"$*\" = login ] && [ \"$HOME\" != \"\(home.path)\" ] || exit 64\n\(save)\n".write(to: agy, atomically: true, encoding: .utf8)
+                try! fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: agy.path)
+            }
+            let keychains = Happ.run("/usr/bin/security", ["list-keychains"]).1 + Happ.run("/usr/bin/security", ["default-keychain"]).1
+            let payC = makePayload(email: "gamma@example.com", secret: "SECRET_GAMMA_TOKEN"), payD = makePayload(email: "beta@example.com", secret: "SECRET_DELTA_TOKEN")
+            fakeAgy("echo 'add-generic-password -U -s \"gemini\" -a \"antigravity\" -w \"\(AntigravityAccounts.encodeGoKeyring(payC))\"' | /usr/bin/security -i")
+            events.removeAll(); d.lastAlert = nil
+            await d.addAntigravityAccount()
+            let gamma = d.profiles.store.antigravityAccounts.last
+            check(gamma?.email == "gamma@example.com" && gamma.flatMap { AntigravityAccounts.readStoredPayload(for: $0)?.refreshToken } == "1//0fake-SECRET_GAMMA_TOKEN",
+                  "Antigravity sign-in: the new account is saved (\(d.lastAlertText ?? "-"))")
+            check(AntigravityAccounts.currentEmail() == "alpha@example.com" && events.isEmpty && d.lastAlert == L("Antigravity account added", "Аккаунт Antigravity добавлен"),
+                  "Antigravity sign-in: the account in use and the running apps are not touched, switching is offered")
+            fakeAgy("mkdir -p \"$HOME/.gemini/antigravity-cli\"; printf '%s' '\(payD)' > \"$HOME/.gemini/antigravity-cli/antigravity-oauth-token\"")
+            await d.addAntigravityAccount()
+            check(d.profiles.store.antigravityAccounts.count == 3 && AntigravityAccounts.readStoredPayload(for: savedB)?.refreshToken == "1//0fake-SECRET_DELTA_TOKEN"
+                  && d.lastAlert == L("Antigravity sign-in updated", "Вход в Antigravity обновлён"), "Antigravity sign-in to a known account: its login is replaced")
+            fakeAgy("exit 0")
+            await d.addAntigravityAccount()
+            check(d.profiles.store.antigravityAccounts.count == 3 && d.lastAlert == L("Could not sign in to Antigravity", "Не удалось войти в Antigravity"),
+                  "Antigravity sign-in without a saved login: an alert, nothing added")
+            check(Happ.run("/usr/bin/security", ["list-keychains"]).1 + Happ.run("/usr/bin/security", ["default-keychain"]).1 == keychains,
+                  "the Mac's own Keychain list is unchanged")
+            check(!fm.fileExists(atPath: storeDir.appendingPathComponent("sign-in").path),
+                  "the temporary Keychain and folder are deleted")
+            try! AntigravityAccounts.writeStoredPayloadJson(payB, for: savedB)
+
             done = true
         }
         while !done { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
@@ -5439,7 +5770,7 @@ if args.count >= 2, args[1] == "antigravity-selftest" {
     let ledgerLines = ledgerText.split(separator: "\n")
     check(ledgerLines.count == 2 && !ledgerText.contains("@"), "switch ledger has 2 hash-only entries (no raw emails)")
     let logText = (try? String(contentsOf: Log.file, encoding: .utf8)) ?? ""
-    check(!logText.contains("SECRET_ALPHA_TOKEN") && !logText.contains("SECRET_BETA_TOKEN") && !logText.contains("ya29.fake") && !logText.contains("1//0fake") && !logText.contains("alpha@example.com") && !logText.contains("beta@example.com"),
+    check(!logText.contains("SECRET_ALPHA_TOKEN") && !logText.contains("SECRET_BETA_TOKEN") && !logText.contains("SECRET_GAMMA_TOKEN") && !logText.contains("SECRET_DELTA_TOKEN") && !logText.contains("ya29.fake") && !logText.contains("1//0fake") && !logText.contains("alpha@example.com") && !logText.contains("beta@example.com"),
           "no tokens or raw Antigravity emails leaked in switcher.log")
     let acctJson = (try? String(contentsOf: accountsFile, encoding: .utf8)) ?? ""
     check(!acctJson.contains("SECRET_ALPHA_TOKEN") && !acctJson.contains("SECRET_BETA_TOKEN") && !acctJson.contains("1//0fake"),
@@ -5460,7 +5791,8 @@ if args.count >= 2, args[1] == "codex-selftest" {
         guard URL(fileURLWithPath: r).pathComponents.dropLast().last.map({ $0.hasPrefix("claude-switcher-codex-selftest-") }) == true
               || URL(fileURLWithPath: r).lastPathComponent.hasPrefix("claude-switcher-codex-selftest-") else { return ["root \(root)"] }
         return [CodexAccounts.authFile, CodexAccounts.managedFile, CodexAccounts.managedHomes,
-                URL(fileURLWithPath: CodexAccounts.cliPath), CodexAccounts.namesFile, Log.file].compactMap { u in
+                URL(fileURLWithPath: CodexAccounts.cliPath), CodexAccounts.namesFile, Log.file,
+                URL(fileURLWithPath: env["CLAUDE_SWITCHER_CODEX_BIN"] ?? "/none")].compactMap { u in
             let std = u.standardizedFileURL
             // the deepest existing folder, resolved: a symlink there must not lead out of the root
             var dir = std.deletingLastPathComponent()
@@ -5483,7 +5815,8 @@ if args.count >= 2, args[1] == "codex-selftest" {
             for (k, s) in [("CLAUDE_SWITCHER_CLAUDE_DIR", "claude"), ("CLAUDE_SWITCHER_STORE_DIR", "store"),
                            ("CLAUDE_SWITCHER_CLI_JSON", "claude.json"), ("CLAUDE_SWITCHER_CLI_KEYCHAIN_FILE", "keychain.json"),
                            ("CLAUDE_SWITCHER_LOG_DIR", "logs"), ("CLAUDE_SWITCHER_CODEX_HOME", "codex"),
-                           ("CLAUDE_SWITCHER_CODEXBAR_DIR", "codexbar"), ("CLAUDE_SWITCHER_CODEXBAR_CLI", "fake-codexbar-cli")] {
+                           ("CLAUDE_SWITCHER_CODEXBAR_DIR", "codexbar"), ("CLAUDE_SWITCHER_CODEXBAR_CLI", "fake-codexbar-cli"),
+                           ("CLAUDE_SWITCHER_CODEX_BIN", "fake-codex")] {
                 e[k] = base.appendingPathComponent(s).path
             }
             e.removeValue(forKey: "CODEX_HOME")
@@ -5586,10 +5919,15 @@ if args.count >= 2, args[1] == "codex-selftest" {
         d.menuNeedsUpdate(menu)
         let titles = menu.items.map { $0.isSeparatorItem ? "---" : $0.title }
         let h = titles.firstIndex(of: L("Codex accounts", "Аккаунты Codex")) ?? -1
-        let signIn = titles.firstIndex(of: L("Sign in to a new account…", "Войти в новый аккаунт…")) ?? -1
+        let signIn = titles.firstIndex(of: L("Sign in to a new account", "Войти в новый аккаунт")) ?? -1
         let claudeHeader = titles.firstIndex(of: L("Claude accounts", "Аккаунты Claude")) ?? -1
         check(claudeHeader >= 0 && h > claudeHeader && signIn > h && titles[h - 1] == "---" && titles[signIn - 1] == "---",
               "menu: Codex section between the Claude accounts and “Sign in…”, separated (\(titles.prefix(9)))")
+        let choices = signIn >= 0 ? (menu.items[signIn].submenu?.items ?? []).filter { !$0.isSeparatorItem } : []
+        check(choices.map(\.action) == [#selector(AppDelegate.addNewAccount), #selector(AppDelegate.addNewAccountViaHapp), #selector(AppDelegate.addCodexAccountAction),
+                                        #selector(AppDelegate.addAntigravityAccountAction), #selector(AppDelegate.addAntigravityByTokenAction)]
+              && choices.allSatisfy { $0.target === d } && choices[2].isEnabled && choices[3].isEnabled,
+              "menu: “Sign in…” asks which service (\(choices.map(\.title)))")
         let rows = h >= 0 ? Array(menu.items[(h + 1)...].prefix { !$0.isSeparatorItem }) : []
         check(rows.map(\.title) == ["Second  · Pro 5x", "First  · Plus", "fourth@example.com", "third@example.com"],
               "menu: one row per Codex account with its plan (\(rows.map(\.title)))")
@@ -5852,6 +6190,72 @@ if args.count >= 2, args[1] == "codex-selftest" {
             check(pid3 == 77777 && openFlags == [false, true],
                   "runLaunchLoop: imposter returned on attempt 1 -> rejected, retried with newInstance=true")
 
+            done = true
+        }
+        while !done { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+    }
+    // "Sign in to a new account → Codex" with a fake `codex login`
+    MainActor.assumeIsolated {
+        let E = "eeeeeeee-0000-4000-8000-0000000000ee"
+        let next = root.appendingPathComponent("next-login.json"), hang = root.appendingPathComponent("hang")
+        let codexBin = URL(fileURLWithPath: CodexAccounts.loginBinary ?? env["CLAUDE_SWITCHER_CODEX_BIN"]!)
+        try! """
+            #!/bin/sh
+            [ "$*" = "login" ] || { echo "bad arguments: $*" >&2; exit 64; }
+            [ -e "\(hang.path)" ] && { echo "waiting"; exec sleep 30; }
+            echo "open https://auth.example.com/?state=x"
+            cp "\(next.path)" "$CODEX_HOME/auth.json" 2>/dev/null || { echo "Error: access denied" >&2; exit 1; }
+            """.write(to: codexBin, atomically: true, encoding: .utf8)
+        try! fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: codexBin.path)
+        func records() -> [[String: Any]] {
+            let o = try? JSONSerialization.jsonObject(with: Data(contentsOf: CodexAccounts.managedFile)) as? [String: Any]
+            return o?["accounts"] as? [[String: Any]] ?? []
+        }
+        func homeCount() -> Int { (try? fm.contentsOfDirectory(atPath: homes.path).count) ?? 0 }
+        let d = AppDelegate()
+        let live = try! Data(contentsOf: CodexAccounts.authFile), before = records(), homesBefore = homeCount()
+        var done = false
+        Task { @MainActor in
+            writeAuth(next, E, "New.User@example.com", "plus")
+            await d.addCodexAccount()
+            let rec = records().last ?? [:]
+            let recHome = rec["managedHomePath"] as? String ?? "-"
+            check(records().count == before.count + 1 && rec["email"] as? String == "new.user@example.com" && rec["workspaceAccountID"] as? String == E
+                  && (rec["authFingerprint"] as? String)?.count == 64 && UUID(uuidString: rec["id"] as? String ?? "") != nil,
+                  "Codex sign-in: the new account is in CodexBar's list")
+            check(NSArray(array: Array(records().dropLast())).isEqual(to: before), "Codex sign-in: the other records are unchanged")
+            check((try? Data(contentsOf: CodexAccounts.authFile)) == live, "Codex sign-in: ~/.codex/auth.json is not touched")
+            check(d.lastAlert == L("Codex account added", "Аккаунт Codex добавлен") && d.signIn == nil, "Codex sign-in: offers to switch (\(d.lastAlert ?? "-"))")
+
+            // the same account again, and this time "Switch now"
+            try! fm.copyItem(at: next, to: root.appendingPathComponent("promote/\(rec["id"] as? String ?? "-").json"))
+            d.testConfirmAnswer = true
+            await d.addCodexAccount()
+            let again = records().last ?? [:]
+            check(records().count == before.count + 1 && again["id"] as? String == rec["id"] as? String && again["managedHomePath"] as? String != recHome
+                  && !fm.fileExists(atPath: recHome) && homeCount() == homesBefore + 1, "Codex sign-in again: same record, new login, old folder removed")
+            check(CodexAccounts.identity(authFile: CodexAccounts.authFile)?.id == E, "Codex sign-in: “Switch now” makes it the active account")
+
+            // refused in the browser
+            try! fm.removeItem(at: next); d.lastAlert = nil
+            await d.addCodexAccount()
+            check(d.lastAlertText == "Error: access denied" && records().count == before.count + 1 && homeCount() == homesBefore + 1,
+                  "Codex sign-in refused: the reason is shown, nothing is added (\(d.lastAlertText ?? "-"))")
+
+            // cancelled from the menu
+            fm.createFile(atPath: hang.path, contents: nil); d.lastAlert = nil
+            let started = Date()
+            let running = Task { await d.addCodexAccount() }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            let menu = NSMenu()
+            d.menuNeedsUpdate(menu)
+            let cancel = menu.items.first { $0.action == #selector(AppDelegate.cancelSignIn) }
+            check(cancel?.isEnabled == true && !menu.items.contains { $0.title == L("Sign in to a new account", "Войти в новый аккаунт") },
+                  "menu: “Cancel…” while the browser is open (\(cancel?.title ?? "-"))")
+            d.cancelSignIn()
+            await running.value
+            check(d.signIn == nil && d.lastAlert == nil && Date().timeIntervalSince(started) < 10 && homeCount() == homesBefore + 1,
+                  "Codex sign-in cancelled: stops at once, no alert, nothing left behind")
             done = true
         }
         while !done { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
