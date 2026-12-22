@@ -286,6 +286,9 @@ def check_round2(say):
       codex.plans_of([("", "pro", 5, []), ("", "plus", 5, [])])[0], "plan seen: same second, same answer in any order")
     t(prices_for("gpt-6.2-astra", "default", 0)[3] == 10.0 and prices_for("gpt-6.2-astra", "default", 1)[3] == 20.0,
       "Astra cache write $10 / $20 (short / long)")
+    t(prices_for("gpt-6.3-astra", "default", 0) == (8.0, 0.4, 40.0, 10.0)
+      and prices_for("gpt-6.3-astra", "default", 1) == (16.0, 0.8, 60.0, 20.0)
+      and prices_for("gpt-6.3-astra", "priority", 1) == (32.0, 1.6, 120.0, 40.0), "Astra 6.3 prices: short, long, fast long")
     t(codex.price_estimated("gpt-5.5", "priority", 1) and not codex.price_estimated("gpt-5.5", "priority", 0)
       and not codex.price_estimated("gpt-6.2-sol", "priority", 1), "Fast long context of 5.5 / 5.4 is an estimate")
     now = 1795600000

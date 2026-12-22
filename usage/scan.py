@@ -74,6 +74,7 @@ def parent_session(path):
 
 def scan(con, verbose=False):
     now = int(time.time())
+    repriced = core.reprice(con)
     known = {p: (i, off, size) for i, p, off, size in con.execute("SELECT id,path,offset,size FROM files")}
     todo = []
     unreadable = malformed = 0
@@ -174,7 +175,8 @@ def scan(con, verbose=False):
         n_bytes += pos - off
         con.commit()
     return {"files": len(todo), "rows": n_rows, "hits": n_hits, "mb": round(n_bytes / 1e6, 1),
-            "unreadableFiles": unreadable, "malformedUsageLines": malformed, "oldestEntry": oldest}
+            "unreadableFiles": unreadable, "malformedUsageLines": malformed, "oldestEntry": oldest,
+            "repriced": repriced}
 
 
 def attribute(con, since=None):

@@ -104,7 +104,8 @@ The combined timeline counts each Codex account once using `codex.accounts[]`. T
 | gpt-6.1-terra | 1.00 | 0.05 | 5.00 | 1.25 |
 | gpt-6-sol | 2.00 | 0.20 | 10.00 | 2.50 |
 | gpt-6-astra | 10.00 | 1.00 | 50.00 | 12.50 |
-| gpt-6.2-astra | 8.00 | 0.40 | 40.00 | — (input price) |
+| gpt-6.2-astra | 8.00 | 0.40 | 40.00 | 10.00 |
+| gpt-6.3-astra | 8.00 | 0.40 | 40.00 | 10.00 |
 | gpt-6-luna | 0.10 | 0.01 | 0.50 | 0.125 |
 | gpt-5.6-sol | 4.00 | 0.40 | 20.00 | 5.00 |
 | gpt-5.6-terra | 2.00 | 0.20 | 12.00 | 2.50 |

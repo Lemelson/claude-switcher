@@ -3,6 +3,7 @@
 The data lives next to the switcher profiles:
   ~/Library/Application Support/ClaudeSwitcher/usage/usage.db
 """
+import functools
 import glob
 import json
 import os
@@ -22,12 +23,16 @@ OVERVIEW_KEEP = 31 * 86400
 CODEXBAR_HISTORY = f"{HOME}/Library/Application Support/com.steipete.codexbar/history/claude.json"
 PRICE_CACHE = f"{HOME}/Library/Caches/CodexBar/model-pricing/models-dev-v1.json"
 # $ per 1M tokens: (input, output, 5-minute cache write, cache read).
-# Checked on 23.11.2026 against the official Anthropic price table. A 1-hour cache write = 2 × input.
+# Checked on 22.12.2026 against https://platform.claude.com/docs/en/about-claude/pricing.
+# A 1-hour cache write = 2 × input. After an edit here `reprice` recomputes the stored rows on the next pass.
 PRICES = {
     "claude-fable-5-2": (8, 40, 10, 0.2),
     "claude-fable-5-1": (10, 50, 12.5, 0.25),
     "claude-fable-5": (10, 50, 12.5, 1),
+    "claude-mythos-5-2": (8, 40, 10, 0.2),
+    "claude-mythos-5-1": (10, 50, 12.5, 0.25),
     "claude-mythos-5": (10, 50, 12.5, 1),
+    "claude-opus-5-6": (4, 20, 5, 0.2),
     "claude-opus-5-5": (4, 20, 5, 0.2),
     "claude-opus-5": (5, 25, 6.25, 0.5),
     "claude-opus-4-8": (5, 25, 6.25, 0.5),
@@ -36,14 +41,18 @@ PRICES = {
     "claude-opus-4-5": (5, 25, 6.25, 0.5),
     "claude-opus-4-1": (15, 75, 18.75, 1.5),
     "claude-opus-4": (15, 75, 18.75, 1.5),
+    "claude-sonnet-5-6": (2, 10, 2.5, 0.1),
     "claude-sonnet-5-5": (2, 10, 2.5, 0.1),
     "claude-sonnet-5": (2, 10, 2.5, 0.2),
+    "claude-sonnet-4-6": (3, 15, 3.75, 0.3),
+    "claude-sonnet-4-5": (3, 15, 3.75, 0.3),
     "claude-sonnet-4": (3, 15, 3.75, 0.3),
     "claude-haiku-5-5": (0.1, 0.5, 0.125, 0.01),
     "claude-haiku-4-5": (1, 5, 1.25, 0.1),
 }
 HAIKU55_LONG = (0.5, 2.5, 0.625, 0.05)  # requests longer than 100k tokens
 _PRICE_KEYS = sorted(PRICES, key=len, reverse=True)
+_NEWER_VERSION = re.compile(r"-\d{1,2}(?!\d)")   # "-7" after "claude-opus-5": another model; "-20260101" is a date
 
 
 # The model families every per-model breakdown of a Claude account carries (`daily[].m`, `weeks[].m`,
@@ -59,11 +68,29 @@ def family(model):
     return "other"
 
 
+@functools.lru_cache(maxsize=1)
+def _catalog():
+    """Anthropic models of the models.dev price list CodexBar keeps up to date; {} when it cannot be read."""
+    try:
+        with open(PRICE_CACHE) as fh:
+            return json.load(fh)["catalog"]["providers"]["anthropic"]["models"]
+    except Exception:
+        return {}
+
+
 def price_of(model):
+    """(price key, prices) of a model. A version missing from PRICES is never priced as its predecessor
+    (Opus 5.6 went out at Opus 5 prices that way): it takes the models.dev price, or has none."""
     for k in _PRICE_KEYS:
         if model.startswith(k):
+            if _NEWER_VERSION.match(model, len(k)):
+                break
             return k, PRICES[k]
-    return None, None
+    c = (_catalog().get(model) or {}).get("cost") or {}
+    try:
+        return model, tuple(float(c[x]) for x in ("input", "output", "cache_write", "cache_read"))
+    except (KeyError, TypeError, ValueError):
+        return None, None
 
 
 def cost(model, inp, out, cw5, cw1h, cr, fast=False):
@@ -203,6 +230,24 @@ def kv_get(con, k, default=None):
 def kv_set(con, k, v):
     con.execute("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
                 (k, json.dumps(v, ensure_ascii=False)))
+
+
+def reprice(con):
+    """Brings the stored dollars in line with PRICES and returns how many rows changed. Every row is checked
+    once after the table was edited, otherwise only rows without a price. Tokens are never touched."""
+    stamp = json.dumps([PRICES, HAIKU55_LONG], sort_keys=True)
+    edited = kv_get(con, "prices") != stamp
+    upd = []
+    for key, old, model, fast, *tokens in con.execute(
+            "SELECT key,cost,model,fast,inp,out,cw5,cw1h,cr FROM rows" + ("" if edited else " WHERE cost IS NULL")):
+        new = cost(model, *(v or 0 for v in tokens), fast)
+        if new is not None and (old is None or abs(new - old) > 1e-9):
+            upd.append((new, key))
+    con.executemany("UPDATE rows SET cost=? WHERE key=?", upd)
+    if edited:
+        kv_set(con, "prices", stamp)
+    con.commit()
+    return len(upd)
 
 
 def short_name(name):
@@ -361,7 +406,8 @@ TIERS = {
 
 
 def check():
-    """Self-check of the switcher log parsing on made-up lines in a temporary file; never touches the real log."""
+    """Self-check of the prices and of the switcher log parsing on made-up data; never touches the real log
+    or database."""
     import sys
     import tempfile
     ok = True
@@ -370,6 +416,25 @@ def check():
         nonlocal ok
         ok &= bool(cond)
         print(("ok    " if cond else "FAIL  ") + what)
+
+    M = 10**6
+    for model, want in (("claude-opus-5-6", 4 + 20 + 5 + 8 + 0.2), ("claude-sonnet-5-6", 2 + 10 + 2.5 + 4 + 0.1),
+                        ("claude-opus-5", 5 + 25 + 6.25 + 10 + 0.5), ("claude-opus-4-20250514", 15 + 75 + 18.75 + 30 + 1.5),
+                        ("claude-opus-5-6[1m]", 37.2)):
+        got = cost(model, M, M, M, M, M)
+        say(got is not None and abs(got - want) < 1e-9, f"{model}: 1M tokens of each kind = ${got}")
+    say(abs(cost("claude-opus-5-6", M, M, 0, 0, 0, True) - 48) < 1e-9, "Opus 5.6 fast mode: $8 / $40")
+    say(price_of("claude-opus-5-99") == (None, None), "an unknown version has no price, not its predecessor's")
+
+    con = sqlite3.connect(":memory:")
+    con.executescript(SCHEMA)
+    con.executemany("INSERT INTO rows(key,ts,model,inp,out,cw5,cw1h,cr,fast,cost) VALUES(?,1,?,?,0,0,0,?,0,?)", [
+        ("stale", "claude-opus-5-6", M, M, 5.5), ("right", "claude-opus-5-5", M, 0, 4.0),
+        ("unpriced", "claude-sonnet-5-6", M, 0, None), ("unknown", "claude-opus-5-99", M, 0, None)])
+    say(reprice(con) == 2 and dict(con.execute("SELECT key,cost FROM rows")) ==
+        {"stale": 4.2, "right": 4.0, "unpriced": 2.0, "unknown": None}, "reprice: only stale and missing dollars change")
+    say(reprice(con) == 0, "reprice: nothing to do on the next pass")
+    con.close()
 
     a, b, c = ("aaaaaaaa-0000-0000-0000-000000000001", "bbbbbbbb-0000-0000-0000-000000000002",
                "cccccccc-0000-0000-0000-000000000003")
