@@ -1129,6 +1129,16 @@ enum ClaudeCLI {
         try restoreDetailed(account: a, profileDir: profileDir).isRestored
     }
 
+    /// Puts the saved CLI login back when the CLI has no token at all. "Sign in to a new account" clears it, and
+    /// signing back in to a known account in Claude Desktop does not bring it back by itself, so Claude Code and
+    /// T3 Code stayed signed out. A live token, even another account's, is never touched.
+    @discardableResult
+    static func restoreIfSignedOut(account a: Account, profileDir: URL) throws -> Bool {
+        guard readLiveOAuth() == nil,
+              case .valid = savedLoginStatus(account: a, profileDir: profileDir) else { return false }
+        return try restoreDetailed(account: a, profileDir: profileDir).isRestored
+    }
+
     static func removeSavedLogin(accountId: String) {
         deleteKeychain(service: profileKeychainService(accountId))
         clearWarnKey("saved:\(accountId)")
@@ -4524,6 +4534,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if let a = profiles.account(withUuid: uuid) {
                 try profiles.saveCurrent(name: nil)
                 Log.write("autosave: sign-in for “\(a.name)” updated")
+                do { try ClaudeCLI.restoreIfSignedOut(account: a, profileDir: profiles.profileDir(a)) }
+                catch { Log.write("ERROR restoring the CLI login after sign-in: \(error.localizedDescription)") }
                 UsageCollector.triggerAfterSwitch(account: a)
             } else {
                 guard !declinedUuids.contains(uuid), !promptOpen else { return }
@@ -4953,6 +4965,19 @@ if args.count >= 2, args[1] == "cli-selftest" {
         let poisonedOrgB = String(decoding: try! JSONSerialization.data(withJSONObject: makeOAuth(uuid: uuidB, org: orgBanned, token: "SECRET_TOK_BADORG")), as: UTF8.self)
         try! ClaudeCLI.writeKeychain(service: ClaudeCLI.profileKeychainService(accB.id), value: poisonedOrgB)
         check(!d.profiles.hasCliLogin(accB), "hasCliLogin(B) rejects wrong organizationUuid even with matching accountUuid")
+
+        // 3c. Signed out of the CLI, then back in to a known account in Desktop -> the saved CLI login returns
+        check((try? ClaudeCLI.restoreIfSignedOut(account: accB, profileDir: d.profiles.profileDir(accB))) == false
+              && ClaudeCLI.readLiveOAuth() == nil, "restoreIfSignedOut(B) writes nothing from a poisoned profile")
+        check((try? ClaudeCLI.restoreIfSignedOut(account: accA, profileDir: d.profiles.profileDir(accA))) == true
+              && ClaudeCLI.verifiedCurrentUuid() == uuidA, "restoreIfSignedOut(A) brings the saved CLI login back")
+        check((try? ClaudeCLI.restoreIfSignedOut(account: accA, profileDir: d.profiles.profileDir(accA))) == false
+              && ClaudeCLI.verifiedCurrentUuid() == uuidA, "restoreIfSignedOut leaves a live CLI login alone")
+        let (rcRestoreLive, _) = runSubcommand(["cli-restore", accA.name])
+        check(rcRestoreLive == 1 && ClaudeCLI.verifiedCurrentUuid() == uuidA, "cli-restore refuses when the CLI already has a login (rc=\(rcRestoreLive))")
+        try! ClaudeCLI.clearLiveAuth()
+        let (rcRestore, _) = runSubcommand(["cli-restore", accA.name])
+        check(rcRestore == 0 && ClaudeCLI.verifiedCurrentUuid() == uuidA, "cli-restore brings back a missing CLI login (rc=\(rcRestore))")
 
         // 4. cli-save subcommand tests
         // 4a. Desynced live state -> cli-save refuses
@@ -5848,7 +5873,7 @@ if args.count >= 2, args[1] == "codex-selftest" {
     exit(failures == 0 ? 0 : 1)
 }
 
-if args.count >= 2, ["list", "add-current", "restore", "set-happ", "happ-test", "cli-status", "cli-save", "cli-login", "ensure-vpn", "launch-t3"].contains(args[1]) {
+if args.count >= 2, ["list", "add-current", "restore", "set-happ", "happ-test", "cli-status", "cli-save", "cli-restore", "cli-login", "ensure-vpn", "launch-t3"].contains(args[1]) {
     let p = Profiles()
     func formatCliStatus(_ a: Account) -> String {
         switch p.cliLoginStatus(a) {
@@ -5924,6 +5949,12 @@ if args.count >= 2, ["list", "add-current", "restore", "set-happ", "happ-test", 
                 print("ERROR cli-save refused:", reason)
                 exit(1)
             }
+        case "cli-restore":  // ClaudeSwitcher cli-restore <name>: safe while Claude is open, only fills in a missing CLI login
+            guard args.count >= 3, let a = p.store.accounts.first(where: { $0.name == args[2] }) else { print("usage: cli-restore <name>"); exit(2) }
+            guard try ClaudeCLI.restoreIfSignedOut(account: a, profileDir: p.profileDir(a)) else {
+                print("nothing restored: the CLI already has a token, or there is no valid saved login for", a.name); exit(1)
+            }
+            print("restored CLI login for:", a.name)
         case "ensure-vpn":
             var target: Account? = nil
             if let i = args.firstIndex(of: "--account-id"), i + 1 < args.count {
